@@ -153,6 +153,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "journal-intake"
+version = "0.1.0"
+dependencies = [
+ "journal",
+ "journal-store",
+ "journal-verify",
+ "serde",
+ "serde_json",
+ "serde_json_canonicalizer",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
 name = "journal-store"
 version = "0.1.0"
 dependencies = [

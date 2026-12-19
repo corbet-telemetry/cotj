@@ -169,6 +169,43 @@ impl FsLog {
         &self.tree
     }
 
+    /// Call `f(index, entry)` for every entry of the log, in order, reading the entry bundles from
+    /// disk and checking each entry against its leaf hash in the tree. Used to rebuild what a
+    /// writer needs to know about the log after a restart.
+    pub fn for_each_entry(&self, mut f: impl FnMut(u64, &[u8])) -> Result<(), StoreError> {
+        let size = self.tree.size();
+        let full = size / TILE_WIDTH;
+        let rest = (size % TILE_WIDTH) as u16;
+        let mut bundles: Vec<(u64, u16)> = (0..full).map(|i| (i, TILE_WIDTH as u16)).collect();
+        if rest > 0 {
+            bundles.push((full, rest));
+        }
+        for (index, width) in bundles {
+            let bytes = self.read(&TileId {
+                kind: Kind::Entries,
+                index,
+                width,
+            })?;
+            let entries = tile::decode_bundle(&bytes)?;
+            if entries.len() != usize::from(width) {
+                return Err(StoreError::Inconsistent(format!(
+                    "bundle {index} has {} entries, expected {width}",
+                    entries.len()
+                )));
+            }
+            for (i, e) in entries.into_iter().enumerate() {
+                let at = index * TILE_WIDTH + i as u64;
+                if leaf_hash(e) != self.tree.leaf_hash_at(at)? {
+                    return Err(StoreError::Inconsistent(format!(
+                        "entry {at} does not match its leaf hash"
+                    )));
+                }
+                f(at, e);
+            }
+        }
+        Ok(())
+    }
+
     fn read_head(&self) -> Result<Option<Head>, StoreError> {
         let path = self.dir.join("head");
         let text = match fs::read_to_string(&path) {

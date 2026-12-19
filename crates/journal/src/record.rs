@@ -224,7 +224,7 @@ impl From<Schema> for String {
 }
 
 /// Who produced the record (cut 1.1).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Producer {
     /// The rules engine.
@@ -601,6 +601,9 @@ impl Record {
                 "this kind may not come from this producer",
             ));
         }
+        if self.producer_seq.get() < 1 {
+            return Err(RecordError::Invalid("a sequence starts at 1"));
+        }
         self.refs.iter().try_for_each(check_ref)?;
         match &self.body {
             Body::EpisodeSealed(e) if e.first_index > e.last_index => {
@@ -609,6 +612,11 @@ impl Record {
             Body::EvidenceLost(e) => {
                 check_ref(&e.lost)?;
                 match &e.gap {
+                    // A gap silences a range of someone else's sequence, so only the writer, which
+                    // sees the sequences arrive, may declare one.
+                    Some(_) if self.producer != Producer::Writer => Err(RecordError::Invalid(
+                        "only the writer may record a sequence gap",
+                    )),
                     Some(g) if g.from_seq.get() < 1 => {
                         Err(RecordError::Invalid("a sequence starts at 1"))
                     }

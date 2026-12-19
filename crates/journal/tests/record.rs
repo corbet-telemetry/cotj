@@ -112,7 +112,7 @@ fn kinds_and_producers() {
         ("decision", &[Decide]),
         ("observed_elsewhere", &[Writer]),
         ("evidence_lost", &[Writer, R]),
-        ("evidence_lost_gap", &[Writer, R]),
+        ("evidence_lost_gap", &[Writer]),
         ("conflict", &[Writer]),
         ("episode_sealed", &[R]),
     ];
@@ -155,11 +155,25 @@ fn mutate(name: &str, f: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
 }
 
 #[test]
+fn r_may_record_lost_evidence_but_not_a_gap() {
+    let lost = mutate("evidence_lost", |v| v["producer"] = "r".into());
+    assert!(Record::parse(&lost).is_ok());
+}
+
+#[test]
 fn refuses_what_the_cut_forbids() {
     let refused: Vec<(&str, Vec<u8>)> = vec![
         (
             "unknown field",
             mutate("verdict", |v| v["extra"] = 1.into()),
+        ),
+        (
+            "a gap from a producer other than the writer",
+            mutate("evidence_lost_gap", |v| v["producer"] = "r".into()),
+        ),
+        (
+            "producer_seq 0 (sequences start at 1)",
+            mutate("verdict", |v| v["producer_seq"] = 0.into()),
         ),
         (
             "record without a service",

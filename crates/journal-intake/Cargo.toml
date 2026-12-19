@@ -1,0 +1,21 @@
+[package]
+name = "journal-intake"
+description = "cotj journal: the writer's intake (Unix socket, append request, acknowledgement, duplicates and gaps)"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+journal = { path = "../journal" }
+journal-store = { path = "../journal-store" }
+serde = { version = "1", features = ["derive"] }
+serde_json_canonicalizer = "0.4"
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.11"
+thiserror = "2"
+
+[dev-dependencies]
+journal-verify = { path = "../journal-verify" }

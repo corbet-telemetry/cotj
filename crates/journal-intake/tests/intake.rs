@@ -1,0 +1,870 @@
+//! The writer's intake: scripted producers (retries, lost acknowledgements, duplicates with the
+//! same and with different content, gaps filled late and never filled) talk to it over a real
+//! Unix socket or directly, the writer restarts between batches, and in the end the log must hold
+//! every acknowledged record exactly once, record every gap, and pass `journal-verify`.
+
+#![allow(clippy::unwrap_used)]
+
+use journal::note::{Checkpoint, Ed25519Signer, Verifier, origin};
+use journal::record::{
+    Alert, AlertEvent, Body, Hex32, Ident, JsInt, Nanos, Producer, Record, Schema, Text, Verdict,
+    VerdictWord,
+};
+use journal::{Hash, MAX_RECORD_BYTES};
+use journal_intake::server::Server;
+use journal_intake::wire::REQUEST;
+use journal_intake::{Config, Intake, Moment, Outcome};
+use journal_store::FsLog;
+use journal_verify::{Config as VerifyConfig, DirSource, Reason, Report, verify};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const WRITER_SERVICE: &str = "corbet.cot.writer@test";
+/// The retry window of these tests (a test value only; production sets its own).
+const WINDOW: Duration = Duration::from_secs(10);
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn config() -> Config {
+    Config {
+        writer_service: Ident::new(WRITER_SERVICE).unwrap(),
+        retry_window: WINDOW,
+    }
+}
+
+/// A moment `secs` seconds into the test; the wall clock follows.
+fn at(secs: u64) -> Moment {
+    Moment {
+        mono: Duration::from_secs(secs),
+        wall_ns: 1_766_102_400_000_000_000 + secs * 1_000_000_000,
+    }
+}
+
+fn open(dir: &Path, now: Moment) -> Intake {
+    let log = FsLog::open(dir, &origin("test")).unwrap();
+    Intake::open(log, config(), now).unwrap()
+}
+
+/// The fixture key: derived from a fixed phrase, never a real key.
+fn signer() -> Ed25519Signer {
+    let seed: [u8; 32] = Sha256::digest(b"cotj j5 fixture key, not a secret").into();
+    Ed25519Signer::from_seed(origin("test"), seed).unwrap()
+}
+
+/// Sign the durable head and run journal-verify over the directory.
+fn verified(intake: &Intake, dir: &Path) -> Report {
+    intake.log().sign_head(&signer()).unwrap();
+    fs::write(dir.join("vkey"), signer().vkey()).unwrap();
+    verify(
+        &DirSource(dir.to_path_buf()),
+        &VerifyConfig {
+            origin: origin("test"),
+            verifier: Verifier::from_vkey(&signer().vkey()).unwrap(),
+            check_records: true,
+        },
+    )
+    .unwrap()
+}
+
+fn record(producer: Producer, service: &str, seq: u64, body: Body) -> Vec<u8> {
+    Record {
+        schema: Schema,
+        producer,
+        producer_seq: JsInt::new(seq).unwrap(),
+        service: Ident::new(service).unwrap(),
+        at_ns: Nanos(1_766_102_400_000_000_000 + seq),
+        recorded_at_ns: Nanos(1_766_102_400_500_000_000 + seq),
+        refs: vec![],
+        body,
+    }
+    .canonical_bytes()
+    .unwrap()
+}
+
+/// A verdict of r about `service`; `why` makes two records of one sequence differ.
+fn verdict(service: &str, seq: u64, why: &str) -> Vec<u8> {
+    record(
+        Producer::R,
+        service,
+        seq,
+        Body::Verdict(Verdict {
+            from: None,
+            to: VerdictWord::Healthy,
+            reason: Text::new(why).unwrap(),
+            generation: Hex32(Hash([1; 32])),
+        }),
+    )
+}
+
+fn alert(seq: u64) -> Vec<u8> {
+    record(
+        Producer::N,
+        "corbet.cot.n@test",
+        seq,
+        Body::Alert(Alert {
+            alert_id: Ident::new("a1").unwrap(),
+            event: AlertEvent::Raised,
+        }),
+    )
+}
+
+fn svc(seq: u64) -> Vec<u8> {
+    verdict("svc.a", seq, "first")
+}
+
+/// Every entry of the log, by leaf index.
+fn entries(intake: &Intake) -> Vec<Vec<u8>> {
+    let mut all = Vec::new();
+    intake
+        .log()
+        .for_each_entry(|i, e| {
+            assert_eq!(i as usize, all.len());
+            all.push(e.to_vec());
+        })
+        .unwrap();
+    all
+}
+
+fn parsed(intake: &Intake) -> Vec<Record> {
+    entries(intake)
+        .iter()
+        .map(|e| Record::parse(e).unwrap())
+        .collect()
+}
+
+fn appended(o: &Outcome) -> u64 {
+    match o {
+        Outcome::Appended { index } => *index,
+        other => panic!("expected appended, got {other:?}"),
+    }
+}
+
+// ---- the core, driven directly ----
+
+#[test]
+fn a_batch_is_acknowledged_with_index_and_tree_size() {
+    let dir = scratch("ack");
+    let mut intake = open(&dir, at(0));
+    let a = intake.append(&[&svc(1), &svc(2)], at(1)).unwrap();
+    assert_eq!(a.tree_size, 2);
+    assert_eq!(
+        a.outcomes,
+        [
+            Outcome::Appended { index: 0 },
+            Outcome::Appended { index: 1 }
+        ]
+    );
+    let b = intake.append(&[&alert(1), &svc(3)], at(2)).unwrap();
+    assert_eq!(b.tree_size, 4);
+    assert_eq!(
+        b.outcomes,
+        [
+            Outcome::Appended { index: 2 },
+            Outcome::Appended { index: 3 }
+        ]
+    );
+    let r = verified(&intake, &dir);
+    assert!(r.findings.is_empty(), "{:?}", r.findings);
+    assert_eq!(r.size, Some(4));
+}
+
+#[test]
+fn the_same_bytes_again_are_acknowledged_with_the_existing_index() {
+    let dir = scratch("dup-same");
+    let mut intake = open(&dir, at(0));
+    intake.append(&[&svc(1), &svc(2)], at(1)).unwrap();
+    // later, and twice inside one batch, including a copy of a record of that very batch
+    let a = intake
+        .append(&[&svc(2), &svc(3), &svc(3), &svc(1)], at(2))
+        .unwrap();
+    assert_eq!(
+        a.outcomes,
+        [
+            Outcome::Duplicate { index: 1 },
+            Outcome::Appended { index: 2 },
+            Outcome::Duplicate { index: 2 },
+            Outcome::Duplicate { index: 0 },
+        ]
+    );
+    assert_eq!(a.tree_size, 3);
+    // a batch of nothing new appends nothing
+    let b = intake.append(&[&svc(1)], at(3)).unwrap();
+    assert_eq!((b.tree_size, entries(&intake).len()), (3, 3));
+    let r = verified(&intake, &dir);
+    assert!(r.findings.is_empty(), "{:?}", r.findings);
+    assert!(r.conflicts.is_empty());
+}
+
+#[test]
+fn different_bytes_for_a_number_in_the_log_make_one_conflict_and_are_refused() {
+    let dir = scratch("dup-diff");
+    let mut intake = open(&dir, at(0));
+    intake.append(&[&svc(1), &svc(2)], at(1)).unwrap();
+    let other = verdict("svc.a", 2, "second thoughts");
+    let a = intake.append(&[&other], at(2)).unwrap();
+    assert_eq!(
+        a.outcomes,
+        [Outcome::Conflict {
+            original_index: 1,
+            conflict_index: 2
+        }]
+    );
+    assert_eq!(a.tree_size, 3);
+    // the refused record is nowhere in the log; the original is untouched
+    let all = entries(&intake);
+    assert!(!all.contains(&other));
+    assert_eq!(all[1], svc(2));
+    let recs = parsed(&intake);
+    let Body::Conflict(c) = &recs[2].body else {
+        panic!("entry 2 is {:?}", recs[2].body)
+    };
+    assert_eq!(
+        c.original_hash.0.0,
+        <[u8; 32]>::from(Sha256::digest(&all[1]))
+    );
+    assert_eq!(
+        c.conflicting_hash.0.0,
+        <[u8; 32]>::from(Sha256::digest(&other))
+    );
+    assert_eq!(c.subject.producer_seq.get(), 2);
+    assert_eq!(
+        (recs[2].producer, recs[2].producer_seq.get()),
+        (Producer::Writer, 1)
+    );
+    // the producer retrying the refused bytes does not add a second conflict; the original's
+    // bytes are still a duplicate
+    let b = intake.append(&[&other, &svc(2)], at(3)).unwrap();
+    assert_eq!(
+        b.outcomes,
+        [
+            Outcome::Conflict {
+                original_index: 1,
+                conflict_index: 2
+            },
+            Outcome::Duplicate { index: 1 }
+        ]
+    );
+    assert_eq!(entries(&intake).len(), 3);
+    // a third version is another conflict
+    let third = verdict("svc.a", 2, "third version");
+    let c3 = intake.append(&[&third], at(4)).unwrap();
+    assert_eq!(
+        c3.outcomes,
+        [Outcome::Conflict {
+            original_index: 1,
+            conflict_index: 3
+        }]
+    );
+    let r = verified(&intake, &dir);
+    assert!(r.findings.is_empty(), "{:?}", r.findings);
+    assert_eq!(r.conflicts.len(), 2, "{:?}", r.conflicts);
+}
+
+#[test]
+fn a_conflict_inside_one_batch_points_at_the_record_of_that_batch() {
+    let dir = scratch("dup-diff-batch");
+    let mut intake = open(&dir, at(0));
+    let other = verdict("svc.a", 1, "other");
+    let a = intake.append(&[&svc(1), &other], at(1)).unwrap();
+    assert_eq!(
+        a.outcomes,
+        [
+            Outcome::Appended { index: 0 },
+            Outcome::Conflict {
+                original_index: 0,
+                conflict_index: 1
+            }
+        ]
+    );
+    let r = verified(&intake, &dir);
+    assert!(r.findings.is_empty(), "{:?}", r.findings);
+}
+
+#[test]
+fn a_gap_filled_inside_the_window_is_never_recorded() {
+    let dir = scratch("gap-filled");
+    let mut intake = open(&dir, at(0));
+    intake.append(&[&svc(1), &svc(2), &svc(5)], at(1)).unwrap();
+    assert_eq!(
+        intake.pending_gaps(),
+        [(Producer::R, "svc.a".to_string(), 3, 4)]
+    );
+    // 4 arrives: the gap shrinks; 3 arrives late but in time
+    intake.append(&[&svc(4)], at(5)).unwrap();
+    assert_eq!(
+        intake.pending_gaps(),
+        [(Producer::R, "svc.a".to_string(), 3, 3)]
+    );
+    intake.append(&[&svc(3)], at(9)).unwrap();
+    assert!(intake.pending_gaps().is_empty());
+    assert_eq!(intake.tick(at(100)).unwrap(), 0);
+    let r = verified(&intake, &dir);
+    assert!(r.findings.is_empty(), "{:?}", r.findings);
+    assert!(r.recorded_gaps.is_empty());
+}
+
+#[test]
+fn a_gap_never_filled_is_recorded_when_the_window_ends() {
+    let dir = scratch("gap-lost");
+    let mut intake = open(&dir, at(0));
+    // svc.a misses 1..=2 at the start and 4..=5 in the middle; a second space has none
+    intake
+        .append(&[&svc(3), &svc(6), &alert(1), &alert(2)], at(1))
+        .unwrap();
+    assert_eq!(intake.pending_gaps().len(), 2);
+    // before the deadline (1 + 10 s): nothing is recorded, and the log is not yet consistent
+    assert_eq!(intake.tick(at(10)).unwrap(), 0);
+    assert_eq!(verified(&intake, &dir).reasons(), [Reason::ProducerSeqGap]);
+    // at the deadline: both ranges become evidence_lost, one record each
+    assert_eq!(intake.tick(at(11)).unwrap(), 2);
+    assert!(intake.pending_gaps().is_empty());
+    assert_eq!(intake.tick(at(12)).unwrap(), 0);
+    let recs = parsed(&intake);
+    assert_eq!(recs.len(), 6);
+    let mut lost = Vec::new();
+    for (i, r) in recs[4..].iter().enumerate() {
+        assert_eq!(
+            (r.producer, r.producer_seq.get()),
+            (Producer::Writer, i as u64 + 1)
+        );
+        assert_eq!(r.service.as_str(), WRITER_SERVICE);
+        let Body::EvidenceLost(l) = &r.body else {
+            panic!("{:?}", r.body)
+        };
+        let g = l.gap.clone().unwrap();
+        lost.push((
+            g.producer,
+            g.service.as_str().to_string(),
+            g.from_seq.get(),
+            g.to_seq.get(),
+        ));
+    }
+    assert_eq!(
+        lost,
+        [
+            (Producer::R, "svc.a".to_string(), 1, 2),
+            (Producer::R, "svc.a".to_string(), 4, 5)
+        ]
+    );
+    let r = verified(&intake, &dir);
+    assert!(r.findings.is_empty(), "{:?}", r.findings);
+    assert_eq!(r.recorded_gaps.len(), 2, "{:?}", r.recorded_gaps);
+}
+
+#[test]
+fn a_partly_filled_gap_loses_only_what_is_still_missing_and_a_late_arrival_is_still_taken() {
+    let dir = scratch("gap-partial");
+    let mut intake = open(&dir, at(0));
+    intake.append(&[&svc(1), &svc(6)], at(1)).unwrap();
+    intake.append(&[&svc(3)], at(2)).unwrap();
+    assert_eq!(
+        intake.pending_gaps(),
+        [
+            (Producer::R, "svc.a".to_string(), 2, 2),
+            (Producer::R, "svc.a".to_string(), 4, 5)
+        ]
+    );
+    assert_eq!(intake.tick(at(11)).unwrap(), 2);
+    // the producer's retry brings 4 after all: it is in the log, and the log stays consistent
+    let late = intake.append(&[&svc(4)], at(12)).unwrap();
+    assert_eq!(appended(&late.outcomes[0]), 5);
+    let r = verified(&intake, &dir);
+    assert!(r.findings.is_empty(), "{:?}", r.findings);
+    assert_eq!(r.recorded_gaps.len(), 2);
+}
+
+#[test]
+fn a_first_record_above_one_is_a_gap_from_one() {
+    let dir = scratch("gap-first");
+    let mut intake = open(&dir, at(0));
+    intake.append(&[&svc(3)], at(1)).unwrap();
+    assert_eq!(
+        intake.pending_gaps(),
+        [(Producer::R, "svc.a".to_string(), 1, 2)]
+    );
+}
+
+#[test]
+fn a_restart_keeps_what_was_acknowledged_and_the_gaps_still_open() {
+    let dir = scratch("restart");
+    let mut intake = open(&dir, at(0));
+    intake.append(&[&svc(1), &svc(2), &svc(5)], at(1)).unwrap();
+    intake
+        .append(&[&verdict("svc.a", 2, "other")], at(2))
+        .unwrap(); // a conflict: writer seq 1
+    drop(intake);
+
+    // the writer comes back much later: the gap's window starts again, from the restart
+    let mut intake = open(&dir, at(1000));
+    assert_eq!(
+        intake.pending_gaps(),
+        [(Producer::R, "svc.a".to_string(), 3, 4)]
+    );
+    // duplicates are still recognised: same bytes, the old index; the refused bytes, the old conflict
+    let a = intake
+        .append(&[&svc(2), &verdict("svc.a", 2, "other"), &svc(3)], at(1001))
+        .unwrap();
+    assert_eq!(
+        a.outcomes,
+        [
+            Outcome::Duplicate { index: 1 },
+            Outcome::Conflict {
+                original_index: 1,
+                conflict_index: 3
+            },
+            Outcome::Appended { index: 4 },
+        ]
+    );
+    assert_eq!(intake.tick(at(1009)).unwrap(), 0);
+    assert_eq!(intake.tick(at(1010)).unwrap(), 1); // 4..=4: writer seq 2
+    drop(intake);
+
+    // and once more: the writer's own numbers carry on without a gap or a repeat
+    let mut intake = open(&dir, at(2000));
+    assert!(intake.pending_gaps().is_empty());
+    intake
+        .append(&[&verdict("svc.a", 3, "again")], at(2001))
+        .unwrap(); // conflict: writer seq 3
+    let writer_seqs: Vec<u64> = parsed(&intake)
+        .iter()
+        .filter(|r| r.producer == Producer::Writer)
+        .map(|r| r.producer_seq.get())
+        .collect();
+    assert_eq!(writer_seqs, [1, 2, 3]);
+    let r = verified(&intake, &dir);
+    assert!(r.findings.is_empty(), "{:?}", r.findings);
+    assert_eq!(r.recorded_gaps.len(), 1);
+    assert_eq!(r.conflicts.len(), 2);
+}
+
+#[test]
+fn what_the_writer_does_not_take_is_refused_by_name() {
+    let dir = scratch("refused");
+    let mut intake = open(&dir, at(0));
+    let writer = record(
+        Producer::Writer,
+        WRITER_SERVICE,
+        1,
+        Body::ObservedElsewhere(journal::record::ObservedElsewhere {
+            source: Ident::new("relay").unwrap(),
+            observation_hash: Hex32(Hash([2; 32])),
+        }),
+    );
+    let mut spaced = svc(1);
+    spaced.insert(1, b' ');
+    let oversize = {
+        // a valid record made too long by a long reason text (Text allows what Ident does not)
+        let long = "x".repeat(MAX_RECORD_BYTES);
+        let r = Record {
+            schema: Schema,
+            producer: Producer::R,
+            producer_seq: JsInt::new(1).unwrap(),
+            service: Ident::new("svc.a").unwrap(),
+            at_ns: Nanos(1),
+            recorded_at_ns: Nanos(1),
+            refs: vec![],
+            body: Body::Verdict(Verdict {
+                from: None,
+                to: VerdictWord::Healthy,
+                reason: Text::new(long).unwrap(),
+                generation: Hex32(Hash([1; 32])),
+            }),
+        };
+        assert!(r.canonical_bytes().is_err());
+        serde_json::to_vec(&r).unwrap()
+    };
+    let a = intake
+        .append(&[&writer, &spaced, &oversize, b"{}", &svc(1)], at(1))
+        .unwrap();
+    let reasons: Vec<_> = a
+        .outcomes
+        .iter()
+        .map(|o| match o {
+            Outcome::Refused { reason, .. } => *reason,
+            Outcome::Appended { .. } => "appended",
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        reasons,
+        [
+            "reserved_producer",
+            "bad_record",
+            "E-JOURNAL-SIZE",
+            "bad_record",
+            "appended"
+        ]
+    );
+    assert_eq!(entries(&intake), [svc(1)]);
+}
+
+// ---- over the socket ----
+
+struct Client {
+    stream: UnixStream,
+    reader: BufReader<UnixStream>,
+}
+
+impl Client {
+    fn connect(path: &Path) -> Client {
+        let stream = UnixStream::connect(path).unwrap();
+        let reader = BufReader::new(stream.try_clone().unwrap());
+        Client { stream, reader }
+    }
+
+    fn line(&mut self, line: &str) -> Value {
+        writeln!(self.stream, "{line}").unwrap();
+        let mut answer = String::new();
+        self.reader.read_line(&mut answer).unwrap();
+        serde_json::from_str(&answer).unwrap()
+    }
+
+    fn append(&mut self, records: &[Vec<u8>]) -> Value {
+        let body: Vec<&str> = records
+            .iter()
+            .map(|r| std::str::from_utf8(r).unwrap())
+            .collect();
+        self.line(&format!(
+            r#"{{"request":"{REQUEST}","records":[{}]}}"#,
+            body.join(",")
+        ))
+    }
+}
+
+/// A producer with a bounded store of unacknowledged records, retrying until each is acknowledged.
+struct Script {
+    records: BTreeMap<u64, Vec<u8>>,
+    unacked: Vec<u64>,
+    acked: BTreeMap<u64, u64>,
+}
+
+impl Script {
+    fn new(records: impl IntoIterator<Item = (u64, Vec<u8>)>) -> Script {
+        let records: BTreeMap<_, _> = records.into_iter().collect();
+        Script {
+            unacked: records.keys().copied().collect(),
+            records,
+            acked: BTreeMap::new(),
+        }
+    }
+
+    /// Send `seqs` (whatever is still unacknowledged among them). `lose_answer` drops the
+    /// response, as a dying connection does.
+    fn send(&mut self, client: &mut Client, seqs: &[u64], lose_answer: bool) {
+        let batch: Vec<u64> = seqs
+            .iter()
+            .copied()
+            .filter(|s| self.unacked.contains(s))
+            .collect();
+        let bytes: Vec<Vec<u8>> = batch.iter().map(|s| self.records[s].clone()).collect();
+        let answer = client.append(&bytes);
+        if lose_answer {
+            return;
+        }
+        let tree_size = answer["tree_size"].as_u64().unwrap();
+        for (seq, result) in batch.iter().zip(answer["results"].as_array().unwrap()) {
+            match result["status"].as_str().unwrap() {
+                "appended" | "duplicate" => {
+                    let index = result["index"].as_u64().unwrap();
+                    assert!(index < tree_size);
+                    self.acked.insert(*seq, index);
+                    self.unacked.retain(|s| s != seq);
+                }
+                other => panic!("seq {seq}: {other}: {result}"),
+            }
+        }
+    }
+
+    fn retry_until_acked(&mut self, client: &mut Client) {
+        for _ in 0..3 {
+            if self.unacked.is_empty() {
+                return;
+            }
+            let all = self.unacked.clone();
+            self.send(client, &all, false);
+        }
+        assert!(self.unacked.is_empty());
+    }
+}
+
+fn sock(dir: &Path) -> PathBuf {
+    let p = dir.join("s");
+    assert!(p.as_os_str().len() < 100, "socket path too long: {p:?}");
+    p
+}
+
+#[test]
+fn producers_with_retries_and_lost_answers_end_in_a_log_with_every_record_once() {
+    let dir = scratch("sock-retries");
+    let intake = open(&dir, at(0));
+    let server = Server::start(&sock(&dir), intake, Duration::from_secs(3600)).unwrap();
+    let mut client = Client::connect(&sock(&dir));
+
+    let mut r = Script::new((1..=40).map(|s| (s, verdict("svc.a", s, "first"))));
+    let mut b = Script::new((1..=25).map(|s| (s, verdict("svc.b", s, "first"))));
+    let mut n = Script::new((1..=10).map(|s| (s, alert(s))));
+
+    // answers lost: the producers do not know, and send the same records again
+    r.send(&mut client, &(1..=15).collect::<Vec<_>>(), true);
+    b.send(&mut client, &(1..=25).collect::<Vec<_>>(), true);
+    // out of order and overlapping
+    r.send(&mut client, &(10..=30).collect::<Vec<_>>(), false);
+    n.send(&mut client, &[3, 1, 2], false);
+    // a second connection (another producer process) retries what the first lost
+    let mut other = Connection(Client::connect(&sock(&dir)));
+    b.retry_until_acked(&mut other.0);
+    // a record repeated over and over changes nothing
+    for _ in 0..3 {
+        n.send(&mut client, &[1, 2, 3], false);
+    }
+    r.retry_until_acked(&mut client);
+    n.retry_until_acked(&mut client);
+    drop((client, other));
+
+    let intake = server.stop();
+    let all = entries(&intake);
+    assert_eq!(all.len(), 40 + 25 + 10);
+    for script in [&r, &b, &n] {
+        assert_eq!(script.acked.len(), script.records.len());
+        for (seq, index) in &script.acked {
+            assert_eq!(all[*index as usize], script.records[seq]);
+        }
+        // exactly once
+        for bytes in script.records.values() {
+            assert_eq!(all.iter().filter(|e| *e == bytes).count(), 1);
+        }
+    }
+    let report = verified(&intake, &dir);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert!(report.recorded_gaps.is_empty() && report.conflicts.is_empty());
+}
+
+struct Connection(Client);
+
+#[test]
+fn an_acknowledgement_is_never_ahead_of_the_durable_head() {
+    let dir = scratch("sock-durable");
+    let intake = open(&dir, at(0));
+    let server = Server::start(&sock(&dir), intake, Duration::from_secs(3600)).unwrap();
+    let mut client = Client::connect(&sock(&dir));
+    for seq in 1..=6u64 {
+        let answer = client.append(&[svc(seq)]);
+        let size = answer["tree_size"].as_u64().unwrap();
+        // the moment the producer has the answer, the head file on disk already covers it
+        let head = Checkpoint::parse(&fs::read_to_string(dir.join("head")).unwrap()).unwrap();
+        assert!(head.size >= size);
+        assert_eq!(answer["results"][0]["index"].as_u64().unwrap(), seq - 1);
+    }
+    drop(client);
+    server.stop();
+}
+
+#[test]
+fn the_writer_restarts_between_batches_and_the_producers_just_retry() {
+    let dir = scratch("sock-restart");
+    let mut script = Script::new((1..=9).map(|s| (s, svc(s))));
+
+    let server = Server::start(&sock(&dir), open(&dir, at(0)), Duration::from_secs(3600)).unwrap();
+    let mut client = Client::connect(&sock(&dir));
+    script.send(&mut client, &[1, 2, 3, 4], false);
+    script.send(&mut client, &[5, 6], true); // the answer is lost with the writer
+    drop(client);
+    drop(server.stop());
+
+    // writer down: the connection fails, the producer keeps its records
+    assert!(UnixStream::connect(sock(&dir)).is_err());
+
+    let server =
+        Server::start(&sock(&dir), open(&dir, at(500)), Duration::from_secs(3600)).unwrap();
+    let mut client = Client::connect(&sock(&dir));
+    script.retry_until_acked(&mut client);
+    script.send(&mut client, &[7, 8, 9], false);
+    script.retry_until_acked(&mut client);
+    drop(client);
+    let intake = server.stop();
+
+    assert_eq!(entries(&intake).len(), 9);
+    assert_eq!(
+        script.acked.keys().copied().collect::<Vec<_>>(),
+        (1..=9).collect::<Vec<_>>()
+    );
+    // 5 and 6 were appended by the batch whose answer was lost, so the retries are duplicates
+    assert_eq!(script.acked[&5], 4);
+    assert_eq!(script.acked[&6], 5);
+    let report = verified(&intake, &dir);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn conflicts_and_gaps_over_the_socket_are_in_the_log_and_listed_by_verify() {
+    let dir = scratch("sock-gaps");
+    let server = Server::start(&sock(&dir), open(&dir, at(0)), Duration::from_secs(3600)).unwrap();
+    let mut client = Client::connect(&sock(&dir));
+    let answer = client.append(&[svc(1), svc(2), svc(5)]);
+    assert_eq!(answer["tree_size"], 3);
+    let answer = client.append(&[verdict("svc.a", 2, "other")]);
+    assert_eq!(answer["results"][0]["status"], "conflict");
+    assert_eq!(answer["results"][0]["original_index"], 1);
+    assert_eq!(answer["results"][0]["conflict_index"], 3);
+    assert_eq!(answer["tree_size"], 4);
+    drop(client);
+    let mut intake = server.stop();
+    // the window ends (clock handed in; the socket's own ticker is tested below)
+    assert_eq!(intake.tick(at(10_000)).unwrap(), 1);
+    let report = verified(&intake, &dir);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert_eq!(report.recorded_gaps.len(), 1);
+    assert!(
+        report.recorded_gaps[0].contains("3 to 4"),
+        "{:?}",
+        report.recorded_gaps
+    );
+    assert_eq!(report.conflicts.len(), 1);
+}
+
+#[test]
+fn the_server_records_a_lost_gap_by_itself_when_the_window_ends() {
+    let dir = scratch("sock-ticker");
+    let log = FsLog::open(&dir, &origin("test")).unwrap();
+    let cfg = Config {
+        writer_service: Ident::new(WRITER_SERVICE).unwrap(),
+        retry_window: Duration::from_millis(100),
+    };
+    let intake = Intake::open(log, cfg, at(0)).unwrap();
+    let server = Server::start(&sock(&dir), intake, Duration::from_millis(20)).unwrap();
+    let mut client = Client::connect(&sock(&dir));
+    client.append(&[svc(1), svc(3)]);
+    // a retry that arrives inside the window fills part of it
+    std::thread::sleep(Duration::from_millis(600));
+    let answer = client.append(&[svc(2)]); // late: the gap is recorded already, 2 is still taken
+    assert_eq!(answer["results"][0]["status"], "appended");
+    drop(client);
+    let intake = server.stop();
+    let recs = parsed(&intake);
+    assert!(
+        recs.iter()
+            .any(|r| matches!(&r.body, Body::EvidenceLost(l) if l.gap.is_some())),
+        "no evidence_lost in the log"
+    );
+    let report = verified(&intake, &dir);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert_eq!(report.recorded_gaps.len(), 1);
+}
+
+#[test]
+fn bad_requests_get_an_error_line_and_the_connection_goes_on() {
+    let dir = scratch("sock-bad");
+    let server = Server::start(&sock(&dir), open(&dir, at(0)), Duration::from_secs(3600)).unwrap();
+    let mut client = Client::connect(&sock(&dir));
+    for line in [
+        "not json".to_string(),
+        r#"{"request":"corbet.cot.journal.append/9.9","records":[]}"#.to_string(),
+        format!(r#"{{"request":"{REQUEST}"}}"#),
+        format!(r#"{{"request":"{REQUEST}","records":[],"extra":1}}"#),
+    ] {
+        let answer = client.line(&line);
+        assert!(answer["error"].is_string(), "{line}: {answer}");
+        assert!(answer.get("results").is_none());
+    }
+    // the same connection still works, an empty batch is fine, and a bad record is refused
+    assert_eq!(client.append(&[])["results"], json!([]));
+    let answer = client.line(&format!(
+        r#"{{"request":"{REQUEST}","records":[{{"a":1}}]}}"#
+    ));
+    assert_eq!(answer["results"][0]["status"], "refused");
+    assert_eq!(answer["results"][0]["reason"], "bad_record");
+    let answer = client.append(&[svc(1)]);
+    assert_eq!(answer["results"][0]["status"], "appended");
+    drop(client);
+    server.stop();
+}
+
+#[test]
+fn the_socket_is_for_the_owner_and_the_group_and_a_stale_one_is_replaced() {
+    let dir = scratch("sock-mode");
+    let path = sock(&dir);
+    // a socket left behind by a crash: bound once, never removed
+    drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+    assert!(path.exists());
+    let server = Server::start(&path, open(&dir, at(0)), Duration::from_secs(3600)).unwrap();
+    let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o660);
+    // a second writer on the same log is refused by the log's lock
+    assert!(FsLog::open(&dir, &origin("test")).is_err());
+    server.stop();
+    assert!(!path.exists());
+    // and the log can be opened again
+    drop(open(&dir, at(0)));
+}
+
+#[test]
+fn a_file_that_is_not_a_socket_is_never_removed() {
+    let dir = scratch("sock-file");
+    let path = sock(&dir);
+    fs::write(&path, b"not a socket").unwrap();
+    let err = Server::start(&path, open(&dir, at(0)), Duration::from_secs(3600))
+        .err()
+        .unwrap();
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read(&path).unwrap(), b"not a socket");
+}
+
+#[test]
+fn only_the_writer_may_record_a_gap() {
+    let dir = scratch("gap-forged");
+    let mut intake = open(&dir, at(0));
+    intake.append(&[&alert(3)], at(1)).unwrap(); // n's 1..=2 are missing
+    // r tries to cover n's missing numbers: the same record as the writer would write it, with
+    // another sender (sorted compact JSON is the canonical form for this data)
+    let as_writer = record(
+        Producer::Writer,
+        WRITER_SERVICE,
+        1,
+        Body::EvidenceLost(journal::record::EvidenceLost {
+            lost: journal::record::Ref {
+                store: Ident::new("producer-sequence").unwrap(),
+                from_ns: None,
+                to_ns: None,
+                hash: Hex32(Hash([3; 32])),
+            },
+            gap: Some(journal::record::Gap {
+                producer: Producer::N,
+                service: Ident::new("corbet.cot.n@test").unwrap(),
+                from_seq: JsInt::new(1).unwrap(),
+                to_seq: JsInt::new(2).unwrap(),
+            }),
+            why: Text::new("not the sender's to say").unwrap(),
+            found_at_ns: Nanos(1),
+        }),
+    );
+    let mut forged: Value = serde_json::from_slice(&as_writer).unwrap();
+    forged["producer"] = "r".into();
+    let forged = serde_json::to_vec(&forged).unwrap();
+    let a = intake.append(&[&forged], at(2)).unwrap();
+    assert!(
+        matches!(
+            &a.outcomes[0],
+            Outcome::Refused {
+                reason: "bad_record",
+                ..
+            }
+        ),
+        "{:?}",
+        a.outcomes
+    );
+    // n's numbers are still missing, and journal-verify says so
+    assert_eq!(entries(&intake).len(), 1);
+    assert_eq!(verified(&intake, &dir).reasons(), [Reason::ProducerSeqGap]);
+}
