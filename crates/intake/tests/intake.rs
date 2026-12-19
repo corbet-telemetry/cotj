@@ -37,6 +37,15 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
+/// Like [`scratch`], but under a short directory in the system temp dir. A Unix socket path is
+/// limited to about 108 bytes, so a socket must never sit under a long `CARGO_TARGET_TMPDIR`.
+fn sock_scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("cotjt-{}-{name}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
 fn config() -> Config {
     Config {
         writer_service: Ident::new(WRITER_SERVICE).unwrap(),
@@ -607,7 +616,7 @@ fn sock(dir: &Path) -> PathBuf {
 
 #[test]
 fn producers_with_retries_and_lost_answers_end_in_a_log_with_every_record_once() {
-    let dir = scratch("sock-retries");
+    let dir = sock_scratch("sock-retries");
     let intake = open(&dir, at(0));
     let server = Server::start(&sock(&dir), intake, Duration::from_secs(3600)).unwrap();
     let mut client = Client::connect(&sock(&dir));
@@ -655,7 +664,7 @@ struct Connection(Client);
 
 #[test]
 fn an_acknowledgement_is_never_ahead_of_the_durable_head() {
-    let dir = scratch("sock-durable");
+    let dir = sock_scratch("sock-durable");
     let intake = open(&dir, at(0));
     let server = Server::start(&sock(&dir), intake, Duration::from_secs(3600)).unwrap();
     let mut client = Client::connect(&sock(&dir));
@@ -673,7 +682,7 @@ fn an_acknowledgement_is_never_ahead_of_the_durable_head() {
 
 #[test]
 fn the_writer_restarts_between_batches_and_the_producers_just_retry() {
-    let dir = scratch("sock-restart");
+    let dir = sock_scratch("sock-restart");
     let mut script = Script::new((1..=9).map(|s| (s, svc(s))));
 
     let server = Server::start(&sock(&dir), open(&dir, at(0)), Duration::from_secs(3600)).unwrap();
@@ -709,7 +718,7 @@ fn the_writer_restarts_between_batches_and_the_producers_just_retry() {
 
 #[test]
 fn conflicts_and_gaps_over_the_socket_are_in_the_log_and_listed_by_verify() {
-    let dir = scratch("sock-gaps");
+    let dir = sock_scratch("sock-gaps");
     let server = Server::start(&sock(&dir), open(&dir, at(0)), Duration::from_secs(3600)).unwrap();
     let mut client = Client::connect(&sock(&dir));
     let answer = client.append(&[svc(1), svc(2), svc(5)]);
@@ -736,7 +745,7 @@ fn conflicts_and_gaps_over_the_socket_are_in_the_log_and_listed_by_verify() {
 
 #[test]
 fn the_server_records_a_lost_gap_by_itself_when_the_window_ends() {
-    let dir = scratch("sock-ticker");
+    let dir = sock_scratch("sock-ticker");
     let log = FsLog::open(&dir, &origin("test")).unwrap();
     let cfg = Config {
         writer_service: Ident::new(WRITER_SERVICE).unwrap(),
@@ -765,7 +774,7 @@ fn the_server_records_a_lost_gap_by_itself_when_the_window_ends() {
 
 #[test]
 fn bad_requests_get_an_error_line_and_the_connection_goes_on() {
-    let dir = scratch("sock-bad");
+    let dir = sock_scratch("sock-bad");
     let server = Server::start(&sock(&dir), open(&dir, at(0)), Duration::from_secs(3600)).unwrap();
     let mut client = Client::connect(&sock(&dir));
     for line in [
@@ -793,7 +802,7 @@ fn bad_requests_get_an_error_line_and_the_connection_goes_on() {
 
 #[test]
 fn the_socket_is_for_the_owner_and_the_group_and_a_stale_one_is_replaced() {
-    let dir = scratch("sock-mode");
+    let dir = sock_scratch("sock-mode");
     let path = sock(&dir);
     // a socket left behind by a crash: bound once, never removed
     drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
@@ -811,7 +820,7 @@ fn the_socket_is_for_the_owner_and_the_group_and_a_stale_one_is_replaced() {
 
 #[test]
 fn a_file_that_is_not_a_socket_is_never_removed() {
-    let dir = scratch("sock-file");
+    let dir = sock_scratch("sock-file");
     let path = sock(&dir);
     fs::write(&path, b"not a socket").unwrap();
     let err = Server::start(&path, open(&dir, at(0)), Duration::from_secs(3600))
