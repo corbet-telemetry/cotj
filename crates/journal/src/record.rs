@@ -455,11 +455,27 @@ pub struct ObservedElsewhere {
     pub observation_hash: Hex32,
 }
 
+/// A range of a producer's sequence that never arrived (both ends inclusive).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Gap {
+    /// The producer whose sequence has the gap.
+    pub producer: Producer,
+    /// The sequence space: the service the producer numbers per.
+    pub service: Ident,
+    /// The first missing number (at least 1).
+    pub from_seq: JsInt,
+    /// The last missing number.
+    pub to_seq: JsInt,
+}
+
 /// Kind `evidence_lost` (from writer, r).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvidenceLost {
     /// The reference that expired or could not be read.
     pub lost: Ref,
+    /// Set when the lost thing is a range of a producer's sequence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap: Option<Gap>,
     /// Why (declared text).
     pub why: Text,
     /// When it was found.
@@ -477,6 +493,32 @@ pub struct EpisodeSealed {
     pub summary: Text,
     /// The hash of the episode's evidence bundle.
     pub bundle_hash: Hex32,
+}
+
+/// Which record a [`Conflict`] is about: a producer's sequence number in one space.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeqKey {
+    /// The producer.
+    pub producer: Producer,
+    /// The sequence space.
+    pub service: Ident,
+    /// The sequence number.
+    pub producer_seq: JsInt,
+}
+
+/// Kind `conflict` (from writer): a second record arrived for a (producer, service, sequence)
+/// already in the log, with different content. The conflicting record is not appended; this is.
+///
+/// The subject is nested under `subject` because the record's own `producer` and `producer_seq`
+/// would otherwise appear twice in one JSON object.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Conflict {
+    /// Which sequence number was contested.
+    pub subject: SeqKey,
+    /// SHA-256 (lowercase hex) of the canonical bytes of the record in the log.
+    pub original_hash: Hex32,
+    /// SHA-256 (lowercase hex) of the canonical bytes of the refused record.
+    pub conflicting_hash: Hex32,
 }
 
 /// The kind and its content (cut 1.2). Serialised flat into the record with a `kind` field.
@@ -499,6 +541,8 @@ pub enum Body {
     EvidenceLost(EvidenceLost),
     /// See [`EpisodeSealed`].
     EpisodeSealed(EpisodeSealed),
+    /// See [`Conflict`].
+    Conflict(Conflict),
 }
 
 impl Body {
@@ -512,6 +556,7 @@ impl Body {
             Body::Decision(_) => &[Producer::Decide],
             Body::ObservedElsewhere(_) => &[Producer::Writer],
             Body::EvidenceLost(_) => &[Producer::Writer, Producer::R],
+            Body::Conflict(_) => &[Producer::Writer],
         }
     }
 }
@@ -525,9 +570,9 @@ pub struct Record {
     pub producer: Producer,
     /// The producer's own gapless sequence number.
     pub producer_seq: JsInt,
-    /// The root's service key, where one applies.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub service: Option<Ident>,
+    /// The root's service key. Required: a record about no service carries the producer's reserved
+    /// key `corbet.cot.<producer>@<environment>`.
+    pub service: Ident,
     /// When it happened.
     pub at_ns: Nanos,
     /// When the writer appended it.
@@ -561,7 +606,24 @@ impl Record {
             Body::EpisodeSealed(e) if e.first_index > e.last_index => {
                 Err(RecordError::Invalid("episode ends before it starts"))
             }
-            Body::EvidenceLost(e) => check_ref(&e.lost),
+            Body::EvidenceLost(e) => {
+                check_ref(&e.lost)?;
+                match &e.gap {
+                    Some(g) if g.from_seq.get() < 1 => {
+                        Err(RecordError::Invalid("a sequence starts at 1"))
+                    }
+                    Some(g) if g.from_seq > g.to_seq => {
+                        Err(RecordError::Invalid("gap ends before it starts"))
+                    }
+                    _ => Ok(()),
+                }
+            }
+            Body::Conflict(c) if c.subject.producer_seq.get() < 1 => {
+                Err(RecordError::Invalid("a sequence starts at 1"))
+            }
+            Body::Conflict(c) if c.original_hash == c.conflicting_hash => Err(
+                RecordError::Invalid("a conflict needs two different records"),
+            ),
             _ => Ok(()),
         }
     }

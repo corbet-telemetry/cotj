@@ -63,7 +63,9 @@ impl Checkpoint {
         )
     }
 
-    /// Parse the note text. Extension lines are refused: the journal writes none.
+    /// Parse the note text. Extension lines are refused: the journal writes none, so this parser is
+    /// for the journal's own checkpoints only. tlog-checkpoint allows extension lines, so a witness
+    /// or co-signer path for foreign checkpoints must not reuse it.
     pub fn parse(text: &str) -> Result<Checkpoint, NoteError> {
         let body = text
             .strip_suffix('\n')

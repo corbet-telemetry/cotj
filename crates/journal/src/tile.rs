@@ -70,6 +70,34 @@ impl TileId {
     }
 }
 
+impl TileId {
+    /// The inverse of [`TileId::path`]: `None` for any path that is not exactly the canonical
+    /// name of a tile or bundle (wrong level, padding, width 0 or 256 as a partial, and so on).
+    pub fn parse(path: &str) -> Option<TileId> {
+        let rest = path.strip_prefix("tile/")?;
+        let (kind, rest) = rest.split_once('/')?;
+        let kind = if kind == "entries" {
+            Kind::Entries
+        } else {
+            Kind::Hashes(kind.parse().ok().filter(|l| *l < 64)?)
+        };
+        let (index_part, width) = match rest.split_once(".p/") {
+            Some((i, w)) => (i, w.parse::<u16>().ok()?),
+            None => (rest, TILE_WIDTH as u16),
+        };
+        let mut index: u64 = 0;
+        for group in index_part.split('/') {
+            let digits = group.strip_prefix('x').unwrap_or(group);
+            if digits.len() != 3 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            index = index.checked_mul(1000)?.checked_add(digits.parse().ok()?)?;
+        }
+        let id = TileId { kind, index, width };
+        (id.path() == path && (1..=TILE_WIDTH as u16).contains(&width)).then_some(id)
+    }
+}
+
 /// The tiles and bundles that must exist for a tree of `new` leaves but did not for `old`: every
 /// tile that completed, and the partial tile each level now ends in. Entry bundles come first,
 /// then hash tiles from level 0 up (the order the writer puts them on disk).

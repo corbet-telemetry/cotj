@@ -21,12 +21,31 @@ refuse() { # name, mutation command run in a copy of the golden log
   local name=$1; shift
   cp -r "$golden" "$work/$name"
   (cd "$work/$name" && "$@")
+  if diff -rq "$work/$name" "$golden" >/dev/null; then echo "damage left $name unchanged" >&2; exit 1; fi
   if "$work/oracle" "$work/$name" "$vkey" >/dev/null 2>&1; then echo "oracle accepted: $name" >&2; exit 1; fi
   echo "refused as expected: $name"
 }
-refuse flipped-tile-byte  bash -c 'printf "\x00" | dd of=tile/0/000 bs=1 seek=40 conv=notrunc 2>/dev/null'
+# Every damage is an XOR or a cyclic character shift, so none can leave the file unchanged.
+xor_byte() { python3 -I -c 'import sys; p, o = sys.argv[1], int(sys.argv[2]); b = bytearray(open(p, "rb").read()); b[o] ^= 1; open(p, "wb").write(b)' "$@"; }
+shift_sig_char() { # the 40th base64 character of the (last) signature line moves to the next one of the alphabet
+  python3 -I -c '
+import sys
+p = sys.argv[1]
+a = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+lines = open(p, encoding="utf-8").read().split("\n")
+i = max(k for k, l in enumerate(lines) if l.startswith("\u2014 "))
+head, sig = lines[i].rsplit(" ", 1)
+sig = sig[:40] + a[(a.index(sig[40]) + 1) % 64] + sig[41:]
+lines[i] = head + " " + sig
+open(p, "w", encoding="utf-8").write("\n".join(lines))' "$@"
+}
+bump_size() { # the size line of a checkpoint note: its first digit XOR 1 (still a digit)
+  xor_byte "$1" "$(head -1 "$1" | wc -c)"
+}
+
+refuse flipped-tile-byte  xor_byte tile/0/000 40
 refuse missing-tile       rm tile/0/001
 refuse missing-partial    rm tile/1/000.p/2
-refuse altered-entry      bash -c 'printf "Z" | dd of=tile/entries/001 bs=1 seek=20 conv=notrunc 2>/dev/null'
-refuse altered-checkpoint bash -c 'sed -i "s/^600$/601/" checkpoint'
-refuse wrong-signature    bash -c 'sed -i "s/^— \(.*\) \(.\)/— \1 A/" checkpoints/100'
+refuse altered-entry      xor_byte tile/entries/001 20
+refuse altered-checkpoint bump_size checkpoint
+refuse wrong-signature    shift_sig_char checkpoints/100

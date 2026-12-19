@@ -10,6 +10,7 @@
 //! other than a missing file; a missing file the log needs is a finding, not an I/O error).
 
 use journal::note::{Checkpoint, NoteError, Verifier};
+use journal::record::{Body, Producer};
 use journal::tile::{self, Kind, TILE_WIDTH, TileId};
 use journal::{Hash, Record, Tree, leaf_hash};
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,8 +23,9 @@ use std::path::PathBuf;
 pub trait Source {
     /// The bytes at `path`, or `None` if there is no such file.
     fn read(&self, path: &str) -> io::Result<Option<Vec<u8>>>;
-    /// The names directly inside `dir` (empty if there is no such directory).
-    fn list(&self, dir: &str) -> io::Result<Vec<String>>;
+    /// Every file below `prefix`, as a path relative to the log root, sorted (empty if there is
+    /// nothing there).
+    fn list(&self, prefix: &str) -> io::Result<Vec<String>>;
     /// Every version of `checkpoint`, oldest first. A filesystem has only the current one; a
     /// versioned object store has them all, and a rollback shows in their order.
     fn checkpoint_versions(&self) -> io::Result<Vec<Vec<u8>>> {
@@ -43,17 +45,27 @@ impl Source for DirSource {
         }
     }
 
-    fn list(&self, dir: &str) -> io::Result<Vec<String>> {
-        let mut out = Vec::new();
-        match std::fs::read_dir(self.0.join(dir)) {
-            Ok(rd) => {
-                for e in rd {
-                    out.push(e?.file_name().to_string_lossy().into_owned());
+    fn list(&self, prefix: &str) -> io::Result<Vec<String>> {
+        fn walk(root: &std::path::Path, rel: &str, out: &mut Vec<String>) -> io::Result<()> {
+            match std::fs::read_dir(root.join(rel)) {
+                Ok(rd) => {
+                    for e in rd {
+                        let e = e?;
+                        let child = format!("{rel}/{}", e.file_name().to_string_lossy());
+                        if e.file_type()?.is_dir() {
+                            walk(root, &child, out)?;
+                        } else {
+                            out.push(child);
+                        }
+                    }
+                    Ok(())
                 }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
         }
+        let mut out = Vec::new();
+        walk(&self.0, prefix.trim_end_matches('/'), &mut out)?;
         out.sort();
         Ok(out)
     }
@@ -92,6 +104,9 @@ pub enum Reason {
     TileMalformed,
     /// A tile differs from what the tree built from the level 0 tiles requires.
     TileMismatch,
+    /// A tile or bundle lies beyond what any checkpoint or the head covers (a crashed write that
+    /// restart has not removed, or an upload past the signed size).
+    TileBeyondCoverage,
     /// An entry bundle a checkpoint needs does not exist.
     BundleMissing,
     /// An entry bundle is cut off, or holds the wrong number of entries.
@@ -112,7 +127,7 @@ pub enum Reason {
 
 impl Reason {
     /// Every reason, in the order of the enum.
-    pub const ALL: [Reason; 22] = [
+    pub const ALL: [Reason; 23] = [
         Reason::CheckpointMissing,
         Reason::CheckpointMalformed,
         Reason::CheckpointSignature,
@@ -127,6 +142,7 @@ impl Reason {
         Reason::TileMissing,
         Reason::TileMalformed,
         Reason::TileMismatch,
+        Reason::TileBeyondCoverage,
         Reason::BundleMissing,
         Reason::BundleMalformed,
         Reason::BundleMismatch,
@@ -154,6 +170,7 @@ impl Reason {
             Reason::TileMissing => "tile_missing",
             Reason::TileMalformed => "tile_malformed",
             Reason::TileMismatch => "tile_mismatch",
+            Reason::TileBeyondCoverage => "tile_beyond_coverage",
             Reason::BundleMissing => "bundle_missing",
             Reason::BundleMalformed => "bundle_malformed",
             Reason::BundleMismatch => "bundle_mismatch",
@@ -201,6 +218,11 @@ pub struct Report {
     pub size: Option<u64>,
     /// The root at that size, if the tiles gave one.
     pub root: Option<Hash>,
+    /// Gaps in producer sequences that the log itself records (`evidence_lost` with a `gap`).
+    /// Listed, not findings: a recorded gap is evidence, and the log stays consistent.
+    pub recorded_gaps: Vec<String>,
+    /// Conflicts the writer recorded (a second record for one sequence number).
+    pub conflicts: Vec<String>,
 }
 
 impl Report {
@@ -263,8 +285,11 @@ pub fn verify(src: &dyn Source, cfg: &Config) -> io::Result<Report> {
 
     // 1. The signed checkpoints: per size, and the latest (and its versions, where kept).
     let mut signed: BTreeMap<u64, Checkpoint> = BTreeMap::new();
-    for name in src.list("checkpoints")? {
-        let path = format!("checkpoints/{name}");
+    for path in src.list("checkpoints")? {
+        let name = path
+            .strip_prefix("checkpoints/")
+            .unwrap_or(&path)
+            .to_string();
         let Some(bytes) = src.read(&path)? else {
             continue;
         };
@@ -528,7 +553,9 @@ impl Run<'_> {
         entries: Option<&[Vec<u8>]>,
         sizes: &BTreeSet<u64>,
     ) -> io::Result<()> {
-        let ids: BTreeSet<TileId> = sizes.iter().flat_map(|s| tile::all_for_size(*s)).collect();
+        let ids_needed: BTreeSet<TileId> =
+            sizes.iter().flat_map(|s| tile::all_for_size(*s)).collect();
+        let ids = ids_needed.clone();
         let top_set = tile::all_for_size(sizes.last().copied().unwrap_or(0));
         for id in ids {
             // The level 0 tiles and bundles of the top size were read and checked above.
@@ -569,14 +596,72 @@ impl Run<'_> {
                 }
             }
         }
+        self.stray_tiles(tree, entries, &ids_needed)
+    }
+
+    /// A tile or bundle that no checkpoint or head needs (a superseded partial, or a crashed
+    /// write): where the tree and entries cover it, it must agree; beyond them it must not exist.
+    fn stray_tiles(
+        &mut self,
+        tree: &Tree,
+        entries: Option<&[Vec<u8>]>,
+        needed: &BTreeSet<TileId>,
+    ) -> io::Result<()> {
+        for path in self.src.list("tile")? {
+            let Some(id) = TileId::parse(&path) else {
+                continue;
+            };
+            if needed.contains(&id) {
+                continue;
+            }
+            let Some(bytes) = self.src.read(&path)? else {
+                continue;
+            };
+            let want = match id.kind {
+                Kind::Hashes(_) => tile::hash_tile(tree, &id).ok(),
+                Kind::Entries => entries.and_then(|all| {
+                    let from = (id.index * TILE_WIDTH) as usize;
+                    all.get(from..from + usize::from(id.width))
+                        .and_then(|s| tile::encode_bundle(s.iter().map(Vec::as_slice)).ok())
+                }),
+            };
+            match want {
+                Some(w) if w == bytes => {}
+                Some(_) => {
+                    let reason = if matches!(id.kind, Kind::Entries) {
+                        Reason::BundleMismatch
+                    } else {
+                        Reason::TileMismatch
+                    };
+                    self.find(reason, format!("{path} differs from the log"));
+                }
+                // Not covered. With the entries unknown (their own findings are already made)
+                // a bundle cannot be judged.
+                None if matches!(id.kind, Kind::Entries) && entries.is_none() => {}
+                None => self.find(
+                    Reason::TileBeyondCoverage,
+                    format!("{path} is beyond what the checkpoints and head cover"),
+                ),
+            }
+        }
         Ok(())
     }
 
-    /// Producer sequences: per (producer, service), the numbers in the log must be unique and
-    /// consecutive from the smallest to the largest. Order of arrival does not matter: a late
-    /// record may fill a gap.
+    /// Producer sequences: per (producer, service) space, the numbers in the log must be unique and
+    /// every number from 1 up to the largest seen must be present or inside a gap that an
+    /// `evidence_lost` record declares. Order of arrival does not matter: a late record may fill a
+    /// gap. A `conflict` record is the writer's own record about a refused duplicate: it is listed
+    /// and is not a repeat.
     fn sequences(&mut self, entries: &[Vec<u8>]) {
-        let mut seen: BTreeMap<(String, String), BTreeMap<u64, usize>> = BTreeMap::new();
+        type Space = (String, String);
+        fn producer_name(p: Producer) -> String {
+            serde_json::to_string(&p)
+                .unwrap_or_default()
+                .trim_matches('"')
+                .to_string()
+        }
+        let mut seen: BTreeMap<Space, BTreeMap<u64, usize>> = BTreeMap::new();
+        let mut gaps: BTreeMap<Space, Vec<(u64, u64)>> = BTreeMap::new();
         for (i, e) in entries.iter().enumerate() {
             let rec = match Record::parse(e) {
                 Ok(r) => r,
@@ -585,29 +670,82 @@ impl Run<'_> {
                     continue;
                 }
             };
-            let producer = serde_json::to_string(&rec.producer)
-                .unwrap_or_default()
-                .trim_matches('"')
-                .to_string();
-            let service = rec
-                .service
-                .map(|s| s.as_str().to_string())
-                .unwrap_or_default();
+            match &rec.body {
+                Body::EvidenceLost(l) => {
+                    if let Some(g) = &l.gap {
+                        let space = (producer_name(g.producer), g.service.as_str().to_string());
+                        let (from, to) = (g.from_seq.get(), g.to_seq.get());
+                        self.report.recorded_gaps.push(format!(
+                            "entry {i}: producer {} service {:?}: {from} to {to}",
+                            space.0, space.1
+                        ));
+                        gaps.entry(space).or_default().push((from, to));
+                    }
+                }
+                Body::Conflict(c) => {
+                    self.report.conflicts.push(format!(
+                        "entry {i}: producer {} service {:?} sequence {}: original {} conflicting {}",
+                        producer_name(c.subject.producer),
+                        c.subject.service.as_str(),
+                        c.subject.producer_seq.get(),
+                        c.original_hash.0,
+                        c.conflicting_hash.0
+                    ));
+                }
+                _ => {}
+            }
+            let producer = producer_name(rec.producer);
+            let service = rec.service.as_str().to_string();
             let seq = rec.producer_seq.get();
             let slot = seen.entry((producer.clone(), service.clone())).or_default();
             if let Some(first) = slot.insert(seq, i) {
                 self.find(Reason::ProducerSeqRepeat, format!("producer {producer} service {service:?}: sequence {seq} at entries {first} and {i}"));
             }
         }
-        for ((producer, service), seqs) in seen {
-            let (Some((&lo, _)), Some((&hi, _))) = (seqs.first_key_value(), seqs.last_key_value())
-            else {
+        for (space, seqs) in seen {
+            let Some((&hi, _)) = seqs.last_key_value() else {
                 continue;
             };
-            let missing: Vec<u64> = (lo..=hi).filter(|n| !seqs.contains_key(n)).collect();
-            if let Some(first) = missing.first() {
-                self.find(Reason::ProducerSeqGap, format!("producer {producer} service {service:?}: {} missing between {lo} and {hi}, first {first}", missing.len()));
+            let declared = gaps.get(&space).map(Vec::as_slice).unwrap_or_default();
+            // Ranges between neighbouring numbers, never one entry per number: a producer_seq may
+            // be as large as 2^53 - 1.
+            let mut missing: Vec<(u64, u64)> = Vec::new();
+            let mut prev = 0;
+            for &n in seqs.keys() {
+                if n > prev + 1 {
+                    missing.extend(subtract((prev + 1, n - 1), declared));
+                }
+                prev = n;
+            }
+            if let Some(&(first, _)) = missing.first() {
+                let count: u64 = missing.iter().map(|&(a, b)| b - a + 1).sum();
+                let (producer, service) = space;
+                self.find(Reason::ProducerSeqGap, format!("producer {producer} service {service:?}: {count} missing below {hi}, first {first}"));
             }
         }
     }
+}
+
+/// `range` (inclusive) minus the declared `holes`, as sorted ranges.
+fn subtract(range: (u64, u64), holes: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut holes = holes.to_vec();
+    holes.sort_unstable();
+    let mut out = Vec::new();
+    let mut at = range.0;
+    for (from, to) in holes {
+        if to < at || from > range.1 {
+            continue;
+        }
+        if from > at {
+            out.push((at, from - 1));
+        }
+        at = at.max(to.saturating_add(1));
+        if at > range.1 {
+            return out;
+        }
+    }
+    if at <= range.1 {
+        out.push((at, range.1));
+    }
+    out
 }

@@ -4,8 +4,10 @@
 import json, hashlib, sys
 out = sys.argv[1]
 H = lambda c: c * 64
+# service is required on every record; one about no service carries the producer's reserved key
 common = lambda kind, producer, seq, **kw: dict(
     schema="corbet.cot.journal.record/1.0", kind=kind, producer=producer, producer_seq=seq,
+    service="corbet.cot.%s@production" % producer,
     at_ns="1766102400000000000", recorded_at_ns="1766102400500000000", refs=[], **kw)
 recs = {}
 recs["verdict"] = {**common("verdict","r",7), "service":"infra.node@production/host:fra-0", "from":"healthy","to":"degraded",
@@ -24,6 +26,11 @@ recs["decision"] = {**common("decision","decide",1), "actor":"actor-17","decided
 recs["observed_elsewhere"] = {**common("observed_elsewhere","writer",12), "source":"relay","observation_hash":H("b")}
 recs["evidence_lost"] = {**common("evidence_lost","writer",13), "lost":{"store":"journal-evidence","hash":H("c")},
   "why":"expired","found_at_ns":"1766102400400000000"}
+recs["evidence_lost_gap"] = {**common("evidence_lost","writer",14), "lost":{"store":"journal-evidence","hash":H("c")},
+  "gap":{"producer":"r","service":"infra.node@production/host:fra-0","from_seq":3,"to_seq":5},
+  "why":"never arrived","found_at_ns":"1766102400400000000"}
+recs["conflict"] = {**common("conflict","writer",15), "subject":{"producer":"r","service":"infra.node@production/host:fra-0","producer_seq":7},
+  "original_hash":H("a"),"conflicting_hash":H("b")}
 recs["episode_sealed"] = {**common("episode_sealed","r",8), "first_index":100,"last_index":140,"summary":"degraded then recovered","bundle_hash":H("d")}
 for name, rec in recs.items():
     b = json.dumps(rec, sort_keys=True, separators=(",",":"), ensure_ascii=False).encode()

@@ -1,6 +1,8 @@
 //! `journal-verify [--origin <origin>] [--skip-records] --vkey <vkey | @file> <log dir>`
 //!
-//! Prints one `<reason>\t<detail>` line per finding. Exit codes: 0 consistent, 1 inconsistent,
+//! Prints one `<reason>\t<detail>` line per finding, then one `recorded_gap\t<detail>` line per gap
+//! the log itself records and one `conflict\t<detail>` line per conflict record (neither makes the
+//! log inconsistent), then `consistent\tsize <n>` if there were no findings. Exit codes: 0 consistent, 1 inconsistent,
 //! 2 unreadable (or a usage error).
 
 use journal::note::Verifier;
@@ -57,6 +59,12 @@ fn main() -> ExitCode {
         Ok(report) => {
             for f in &report.findings {
                 println!("{}\t{}", f.reason, f.detail);
+            }
+            for g in &report.recorded_gaps {
+                println!("recorded_gap\t{g}");
+            }
+            for c in &report.conflicts {
+                println!("conflict\t{c}");
             }
             if report.findings.is_empty() {
                 println!("consistent\tsize {}", report.size.unwrap_or(0));

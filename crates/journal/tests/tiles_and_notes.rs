@@ -55,6 +55,45 @@ fn tile_paths_full_and_partial() {
 }
 
 #[test]
+fn tile_paths_parse_back() {
+    for id in [
+        hashes(Kind::Hashes(0), 0, 256),
+        hashes(Kind::Hashes(0), 3, 255),
+        hashes(Kind::Hashes(7), 1_234_067, 1),
+        hashes(Kind::Entries, 999, 256),
+        hashes(Kind::Entries, 1000, 9),
+    ] {
+        assert_eq!(TileId::parse(&id.path()), Some(id), "{}", id.path());
+    }
+    for bad in [
+        "",
+        "tile",
+        "tile/0",
+        "tile/0/00",
+        "tile/0/0000",
+        "tile/0/x000",
+        "tile/0/001/002",
+        "tile/0/x001/002.p",
+        "tile/64/000",
+        "tile/-1/000",
+        "tile/0/000.p/0",
+        "tile/0/000.p/256",
+        "tile/0/000.p/01",
+        "tile/0/000.p/9/9",
+        "tile/0/000.tmp",
+        "tile/entries/x000",
+        "tile/x/000",
+        "/tile/0/000",
+        "checkpoint",
+        "tile/0/x001/x234/067/extra",
+        "tile/0/x00a",
+        "tile/0/+01",
+    ] {
+        assert_eq!(TileId::parse(bad), None, "{bad}");
+    }
+}
+
+#[test]
 fn a_tree_of_70000_is_the_spec_example() {
     // "273 full level 0 tiles, one partial level 0 tile of width 112, one full level 1 tile, one
     // partial level 1 tile of width 17, and one partial level 2 tile of width 1"

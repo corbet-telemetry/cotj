@@ -20,6 +20,8 @@ const KINDS: &[&str] = &[
     "decision",
     "observed_elsewhere",
     "evidence_lost",
+    "evidence_lost_gap",
+    "conflict",
     "episode_sealed",
 ];
 
@@ -42,7 +44,7 @@ fn base(body: Body, producer: Producer) -> Record {
         schema: Schema,
         producer,
         producer_seq: JsInt::new(1).unwrap(),
-        service: None,
+        service: ident("infra.node@production/host:fra-0"),
         at_ns: Nanos(1),
         recorded_at_ns: Nanos(2),
         refs: vec![],
@@ -83,7 +85,7 @@ fn constructed_record_matches_golden() {
         schema: Schema,
         producer: Producer::N,
         producer_seq: JsInt::new(3).unwrap(),
-        service: None,
+        service: ident("corbet.cot.n@production"),
         at_ns: Nanos(1_766_102_400_000_000_000),
         recorded_at_ns: Nanos(1_766_102_400_500_000_000),
         refs: vec![],
@@ -110,6 +112,8 @@ fn kinds_and_producers() {
         ("decision", &[Decide]),
         ("observed_elsewhere", &[Writer]),
         ("evidence_lost", &[Writer, R]),
+        ("evidence_lost_gap", &[Writer, R]),
+        ("conflict", &[Writer]),
         ("episode_sealed", &[R]),
     ];
     let all = [R, Q, L, N, P, Decide, Writer];
@@ -156,6 +160,12 @@ fn refuses_what_the_cut_forbids() {
         (
             "unknown field",
             mutate("verdict", |v| v["extra"] = 1.into()),
+        ),
+        (
+            "record without a service",
+            mutate("verdict", |v| {
+                v.as_object_mut().unwrap().remove("service");
+            }),
         ),
         (
             "null for an optional",
@@ -314,6 +324,52 @@ fn refuses_what_the_cut_forbids() {
             mutate("verdict", |v| v["reason"] = "a\nb".into()),
         ),
         ("empty text", mutate("verdict", |v| v["reason"] = "".into())),
+        (
+            "gap ends before it starts",
+            mutate("evidence_lost_gap", |v| v["gap"]["from_seq"] = 6.into()),
+        ),
+        (
+            "gap starts at 0",
+            mutate("evidence_lost_gap", |v| v["gap"]["from_seq"] = 0.into()),
+        ),
+        (
+            "gap without a service",
+            mutate("evidence_lost_gap", |v| {
+                v["gap"].as_object_mut().unwrap().remove("service");
+            }),
+        ),
+        (
+            "gap with a producer that does not exist",
+            mutate("evidence_lost_gap", |v| v["gap"]["producer"] = "x".into()),
+        ),
+        (
+            "gap bounds as strings",
+            mutate("evidence_lost_gap", |v| v["gap"]["to_seq"] = "5".into()),
+        ),
+        (
+            "gap null",
+            mutate("evidence_lost_gap", |v| v["gap"] = serde_json::Value::Null),
+        ),
+        (
+            "conflict of two identical hashes",
+            mutate("conflict", |v| {
+                v["conflicting_hash"] = v["original_hash"].clone()
+            }),
+        ),
+        (
+            "conflict about sequence 0",
+            mutate("conflict", |v| v["subject"]["producer_seq"] = 0.into()),
+        ),
+        (
+            "conflict without its subject",
+            mutate("conflict", |v| {
+                v.as_object_mut().unwrap().remove("subject");
+            }),
+        ),
+        (
+            "conflict with an uppercase hash",
+            mutate("conflict", |v| v["original_hash"] = "A".repeat(64).into()),
+        ),
         (
             "episode backwards",
             mutate("episode_sealed", |v| v["first_index"] = 141.into()),

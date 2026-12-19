@@ -6,8 +6,8 @@
 
 use journal::note::{Checkpoint, Ed25519Signer, Verifier, origin, sign_checkpoint};
 use journal::record::{
-    Alert, AlertEvent, Body, Hex32, Ident, JsInt, Nanos, Producer, Record, Schema, Verdict,
-    VerdictWord,
+    Alert, AlertEvent, Body, Conflict, EvidenceLost, Gap, Hex32, Ident, JsInt, Nanos, Producer,
+    Record, Ref, Schema, SeqKey, Text, Verdict, VerdictWord,
 };
 use journal::{Hash, Tree};
 use journal_store::FsLog;
@@ -112,15 +112,21 @@ fn the_good_log_is_consistent() {
 
 #[test]
 fn a_size_is_taken_from_the_signed_checkpoint_not_from_the_files() {
-    // The tiles reach 600 but the newest signed checkpoint says 257: the verifier checks 257 and
-    // does not look past it.
+    // The tiles reach 600 but the newest signed checkpoint says 257: the verifier checks 257, and
+    // the tiles past it are reported as beyond coverage, not trusted.
     let dir = golden("size-from-checkpoint");
     fs::copy(dir.join("checkpoints/257"), dir.join("checkpoint")).unwrap();
     fs::remove_file(dir.join("checkpoints/600")).unwrap();
     fs::remove_file(dir.join("head")).unwrap();
     let report = verify(&DirSource(dir), &config(&golden_signer(), false)).unwrap();
-    assert!(report.findings.is_empty(), "{:?}", report.findings);
     assert_eq!(report.size, Some(257));
+    // what lies past 257 is not looked into for its contents, only reported as beyond coverage
+    assert!(!report.findings.is_empty());
+    assert!(
+        report.reasons().iter().all(|r| *r == TileBeyondCoverage),
+        "{:?}",
+        report.reasons()
+    );
 }
 
 // ---- tiles ----
@@ -206,6 +212,52 @@ fn malformed_tiles_and_bundles() {
     b.truncate(b.len() - (2 + b"entry-0599-".len() + 599 % 7));
     fs::write(&p, b).unwrap();
     assert_eq!(run(&dir, false), [BundleMalformed]);
+}
+
+#[test]
+fn tiles_beyond_what_any_checkpoint_covers() {
+    // a crashed write: a partial tile and bundle for entries that were never acknowledged
+    let dir = golden("beyond");
+    fs::write(dir.join("tile/0/002.p/90"), vec![9u8; 90 * 32]).unwrap();
+    assert_eq!(run(&dir, false), [TileBeyondCoverage]);
+    let dir = golden("beyond-bundle");
+    fs::write(dir.join("tile/entries/002.p/90"), b"\0\x01x").unwrap();
+    assert_eq!(run(&dir, false), [TileBeyondCoverage]);
+    let dir = golden("beyond-level");
+    fs::create_dir_all(dir.join("tile/2/000.p")).unwrap();
+    fs::write(dir.join("tile/2/000.p/1"), vec![9u8; 32]).unwrap();
+    assert_eq!(run(&dir, false), [TileBeyondCoverage]);
+    // a whole new tile past the end
+    let dir = golden("beyond-full");
+    fs::write(dir.join("tile/0/003"), vec![9u8; 256 * 32]).unwrap();
+    assert_eq!(run(&dir, false), [TileBeyondCoverage]);
+}
+
+#[test]
+fn a_superseded_partial_tile_must_still_agree() {
+    // Partial tiles of sizes that were never signed stay on disk; they must be prefixes.
+    let dir = golden("stray-ok");
+    let full = fs::read(dir.join("tile/0/000")).unwrap();
+    fs::write(dir.join("tile/0/000.p/50"), &full[..50 * 32]).unwrap();
+    assert_eq!(run(&dir, false), []);
+    fs::write(dir.join("tile/0/000.p/50"), vec![9u8; 50 * 32]).unwrap();
+    assert_eq!(run(&dir, false), [TileMismatch]);
+    // the same for a bundle
+    let dir = golden("stray-bundle-ok");
+    let full = fs::read(dir.join("tile/entries/000")).unwrap();
+    let first = journal::tile::decode_bundle(&full).unwrap();
+    let prefix = journal::tile::encode_bundle(first[..7].iter().copied()).unwrap();
+    fs::write(dir.join("tile/entries/000.p/7"), &prefix).unwrap();
+    assert_eq!(run(&dir, false), []);
+    let mut bad = prefix;
+    *bad.last_mut().unwrap() ^= 1;
+    fs::write(dir.join("tile/entries/000.p/7"), bad).unwrap();
+    assert_eq!(run(&dir, false), [BundleMismatch]);
+    // names that are not tile names are not tiles
+    let dir = golden("stray-names");
+    fs::write(dir.join("tile/0/000.tmp"), b"half a write").unwrap();
+    fs::write(dir.join("tile/0/0000"), b"x").unwrap();
+    assert_eq!(run(&dir, false), []);
 }
 
 // ---- checkpoints ----
@@ -389,12 +441,12 @@ fn a_head_that_disagrees() {
 
 // ---- producer sequences ----
 
-fn rec(producer: Producer, service: Option<&str>, seq: u64, body: Body) -> Vec<u8> {
+fn rec(producer: Producer, service: &str, seq: u64, body: Body) -> Vec<u8> {
     Record {
         schema: Schema,
         producer,
         producer_seq: JsInt::new(seq).unwrap(),
-        service: service.map(|s| Ident::new(s).unwrap()),
+        service: Ident::new(service).unwrap(),
         at_ns: Nanos(1_766_102_400_000_000_000 + seq),
         recorded_at_ns: Nanos(1_766_102_400_500_000_000 + seq),
         refs: vec![],
@@ -407,12 +459,12 @@ fn rec(producer: Producer, service: Option<&str>, seq: u64, body: Body) -> Vec<u
 fn verdict(service: &str, seq: u64) -> Vec<u8> {
     rec(
         Producer::R,
-        Some(service),
+        service,
         seq,
         Body::Verdict(Verdict {
             from: None,
             to: VerdictWord::Healthy,
-            reason: journal::record::Text::new("first").unwrap(),
+            reason: Text::new("first").unwrap(),
             generation: Hex32(Hash([1; 32])),
         }),
     )
@@ -421,11 +473,56 @@ fn verdict(service: &str, seq: u64) -> Vec<u8> {
 fn alert(seq: u64) -> Vec<u8> {
     rec(
         Producer::N,
-        None,
+        "corbet.cot.n@production",
         seq,
         Body::Alert(Alert {
             alert_id: Ident::new("a1").unwrap(),
             event: AlertEvent::Raised,
+        }),
+    )
+}
+
+const WRITER_SERVICE: &str = "corbet.cot.writer@production";
+
+/// The writer's record that `producer`/`service` numbers from..=to never arrived.
+fn lost(seq: u64, producer: Producer, service: &str, from: u64, to: u64) -> Vec<u8> {
+    rec(
+        Producer::Writer,
+        WRITER_SERVICE,
+        seq,
+        Body::EvidenceLost(EvidenceLost {
+            lost: Ref {
+                store: Ident::new("journal-evidence").unwrap(),
+                from_ns: None,
+                to_ns: None,
+                hash: Hex32(Hash([3; 32])),
+            },
+            gap: Some(Gap {
+                producer,
+                service: Ident::new(service).unwrap(),
+                from_seq: JsInt::new(from).unwrap(),
+                to_seq: JsInt::new(to).unwrap(),
+            }),
+            why: Text::new("never arrived").unwrap(),
+            found_at_ns: Nanos(1_766_102_400_400_000_000),
+        }),
+    )
+}
+
+/// The writer's record that a second, different record arrived for r/`service`/`seq`.
+fn conflict(writer_seq: u64, service: &str, seq: u64) -> Vec<u8> {
+    rec(
+        Producer::Writer,
+        WRITER_SERVICE,
+        writer_seq,
+        Body::Conflict(Conflict {
+            subject: SeqKey {
+                producer: Producer::R,
+                service: Ident::new(service).unwrap(),
+                producer_seq: JsInt::new(seq).unwrap(),
+            },
+            original_hash: Hex32(Hash([4; 32])),
+            conflicting_hash: Hex32(Hash([5; 32])),
         }),
     )
 }
@@ -500,6 +597,181 @@ fn a_gap_and_a_repeat_in_different_sequences() {
     assert_eq!(run(&dir, true), [ProducerSeqRepeat, ProducerSeqGap]);
 }
 
+fn report_of(dir: &Path) -> journal_verify::Report {
+    verify(
+        &DirSource(dir.to_path_buf()),
+        &config(&golden_signer(), true),
+    )
+    .unwrap()
+}
+
+#[test]
+fn every_sequence_starts_at_1() {
+    let dir = record_log("seq-start", &[verdict("svc.a", 2), verdict("svc.a", 3)]);
+    let r = report_of(&dir);
+    assert_eq!(r.reasons(), [ProducerSeqGap]);
+    assert!(
+        r.findings[0].detail.contains("first 1"),
+        "{}",
+        r.findings[0].detail
+    );
+    // a recorded gap 1..=1 covers it
+    let dir = record_log(
+        "seq-start-gap",
+        &[
+            verdict("svc.a", 2),
+            verdict("svc.a", 3),
+            lost(1, Producer::R, "svc.a", 1, 1),
+        ],
+    );
+    let r = report_of(&dir);
+    assert!(r.findings.is_empty(), "{:?}", r.findings);
+    assert_eq!(r.recorded_gaps.len(), 1);
+}
+
+#[test]
+fn a_huge_sequence_number_is_a_range_not_a_walk() {
+    let top = (1u64 << 53) - 1;
+    let dir = record_log("seq-huge", &[verdict("svc.a", 1), verdict("svc.a", top)]);
+    let r = report_of(&dir);
+    assert_eq!(r.reasons(), [ProducerSeqGap]);
+    let detail = &r.findings[0].detail;
+    assert!(detail.contains(&format!("{} missing", top - 2)), "{detail}");
+    assert!(detail.contains("first 2"), "{detail}");
+}
+
+#[test]
+fn a_recorded_gap_is_listed_and_the_log_stays_consistent() {
+    let dir = record_log(
+        "gap-recorded",
+        &[
+            verdict("svc.a", 1),
+            verdict("svc.a", 2),
+            verdict("svc.a", 5),
+            lost(1, Producer::R, "svc.a", 3, 4),
+        ],
+    );
+    let r = report_of(&dir);
+    assert!(r.findings.is_empty(), "{:?}", r.findings);
+    assert_eq!(r.exit_code(), 0);
+    assert_eq!(r.recorded_gaps.len(), 1);
+    let g = &r.recorded_gaps[0];
+    assert!(
+        g.contains("producer r") && g.contains("svc.a") && g.contains("3 to 4"),
+        "{g}"
+    );
+    assert!(r.conflicts.is_empty());
+}
+
+#[test]
+fn a_gap_that_no_evidence_lost_covers_is_still_a_finding() {
+    // covers only part of the range
+    let dir = record_log(
+        "gap-partial",
+        &[
+            verdict("svc.a", 1),
+            verdict("svc.a", 6),
+            lost(1, Producer::R, "svc.a", 2, 3),
+        ],
+    );
+    let r = report_of(&dir);
+    assert_eq!(r.reasons(), [ProducerSeqGap]);
+    assert!(
+        r.findings[0].detail.contains("2 missing"),
+        "{}",
+        r.findings[0].detail
+    );
+    assert_eq!(r.recorded_gaps.len(), 1);
+    // covers another service's space
+    let dir = record_log(
+        "gap-other-space",
+        &[
+            verdict("svc.a", 1),
+            verdict("svc.a", 3),
+            lost(1, Producer::R, "svc.b", 2, 2),
+        ],
+    );
+    assert_eq!(run(&dir, true), [ProducerSeqGap]);
+    // covers another producer's space
+    let dir = record_log(
+        "gap-other-producer",
+        &[
+            verdict("svc.a", 1),
+            verdict("svc.a", 3),
+            lost(1, Producer::N, "svc.a", 2, 2),
+        ],
+    );
+    assert_eq!(run(&dir, true), [ProducerSeqGap]);
+    // a gap recorded and then filled late is not an error
+    let dir = record_log(
+        "gap-filled",
+        &[
+            verdict("svc.a", 1),
+            verdict("svc.a", 3),
+            lost(1, Producer::R, "svc.a", 2, 2),
+            verdict("svc.a", 2),
+        ],
+    );
+    assert_eq!(run(&dir, true), []);
+    // a recorded gap beside a different, unrecorded one: only the second is a finding
+    let dir = record_log(
+        "gap-two",
+        &[
+            verdict("svc.a", 1),
+            verdict("svc.a", 3),
+            verdict("svc.a", 5),
+            lost(1, Producer::R, "svc.a", 2, 2),
+        ],
+    );
+    let r = report_of(&dir);
+    assert_eq!(r.reasons(), [ProducerSeqGap]);
+    let d = &r.findings[0].detail;
+    assert!(d.contains("first 4") && d.contains("1 missing"), "{d}");
+}
+
+#[test]
+fn a_conflict_is_listed_and_is_not_a_repeat() {
+    let dir = record_log(
+        "conflict",
+        &[
+            verdict("svc.a", 1),
+            verdict("svc.a", 2),
+            conflict(1, "svc.a", 2),
+            verdict("svc.a", 3),
+        ],
+    );
+    let r = report_of(&dir);
+    assert!(r.findings.is_empty(), "{:?}", r.findings);
+    assert_eq!(r.conflicts.len(), 1);
+    assert!(
+        r.conflicts[0].contains("sequence 2") && r.conflicts[0].contains("svc.a"),
+        "{:?}",
+        r.conflicts
+    );
+    // the writer's own records are a sequence of their own: two conflicts are writer 1 and 2
+    let dir = record_log(
+        "conflict-two",
+        &[
+            verdict("svc.a", 1),
+            conflict(1, "svc.a", 1),
+            conflict(2, "svc.a", 1),
+        ],
+    );
+    let r = report_of(&dir);
+    assert!(r.findings.is_empty(), "{:?}", r.findings);
+    assert_eq!(r.conflicts.len(), 2);
+    // a duplicate that really was appended is still a repeat, conflict record or not
+    let dir = record_log(
+        "conflict-and-repeat",
+        &[
+            verdict("svc.a", 1),
+            verdict("svc.a", 1),
+            conflict(1, "svc.a", 1),
+        ],
+    );
+    assert_eq!(run(&dir, true), [ProducerSeqRepeat]);
+}
+
 #[test]
 fn an_entry_that_is_not_a_record() {
     let dir = record_log(
@@ -537,6 +809,7 @@ fn reason_spellings_are_a_stable_interface() {
             "tile_missing",
             "tile_malformed",
             "tile_mismatch",
+            "tile_beyond_coverage",
             "bundle_missing",
             "bundle_malformed",
             "bundle_mismatch",
@@ -575,6 +848,23 @@ fn the_binary_exits_0_1_or_2() {
     let (code, out, _) = binary(&["--vkey", &vkey, good.to_str().unwrap()]);
     assert_eq!(code, 1);
     assert!(out.starts_with("record_invalid\t"), "{out}");
+    // recorded gaps and conflicts are listed and keep the log consistent
+    let rec_dir = record_log(
+        "bin-records",
+        &[
+            verdict("svc.a", 1),
+            verdict("svc.a", 3),
+            lost(1, Producer::R, "svc.a", 2, 2),
+            conflict(2, "svc.a", 3),
+        ],
+    );
+    let (code, out, _) = binary(&["--vkey", &vkey, rec_dir.to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 3, "{out}");
+    assert!(lines[0].starts_with("recorded_gap\t"), "{out}");
+    assert!(lines[1].starts_with("conflict\t"), "{out}");
+    assert_eq!(lines[2], "consistent\tsize 4", "{out}");
     // 1 inconsistent, with the reason name first on the line
     let bad = golden("bin-bad");
     fs::remove_file(bad.join("tile/0/001")).unwrap();
