@@ -468,10 +468,12 @@ fn a_lost_or_older_head_with_a_signed_checkpoint_beyond_it_is_refused_and_nothin
     let before = files(&dir);
     fs::remove_file(dir.join("head")).unwrap();
     let before: BTreeMap<_, _> = before.into_iter().filter(|(k, _)| k != "head").collect();
-    assert!(matches!(
-        FsLog::open(&dir, &origin_t()),
-        Err(StoreError::Inconsistent(_))
-    ));
+    match FsLog::open(&dir, &origin_t()) {
+        Err(StoreError::Inconsistent(m)) => {
+            assert!(m.contains("no head file") && m.contains("size 20"), "{m}")
+        }
+        other => panic!("{:?}", other.map(|_| ())),
+    }
     assert_eq!(files(&dir), before, "a refused open deleted something");
     // the head file was replaced by an older one
     let (dir, old_head) = make("head-old");
@@ -487,10 +489,15 @@ fn a_lost_or_older_head_with_a_signed_checkpoint_beyond_it_is_refused_and_nothin
             }
         })
         .collect();
-    assert!(matches!(
-        FsLog::open(&dir, &origin_t()),
-        Err(StoreError::Inconsistent(_))
-    ));
+    match FsLog::open(&dir, &origin_t()) {
+        Err(StoreError::Inconsistent(m)) => {
+            assert!(
+                m.contains("head has size 5") && m.contains("size 20"),
+                "{m}"
+            )
+        }
+        other => panic!("{:?}", other.map(|_| ())),
+    }
     assert_eq!(files(&dir), before, "a refused open deleted something");
     // with the right head back, it opens
     let (dir, _) = make("head-fine");

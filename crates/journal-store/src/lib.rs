@@ -275,13 +275,12 @@ impl FsLog {
         }
         let size = head.map_or(0, |h| h.size);
         if size < newest_signed {
+            let have = match head {
+                Some(h) => format!("the head has size {}", h.size),
+                None => "there is no head file".to_string(),
+            };
             return Err(StoreError::Inconsistent(format!(
-                "{} the head, but a checkpoint of size {newest_signed} was signed; nothing was deleted",
-                if head.is_some() {
-                    "an older size is in"
-                } else {
-                    "there is no file for"
-                }
+                "{have}, but a checkpoint of size {newest_signed} was signed; nothing was deleted"
             )));
         }
         Ok(())

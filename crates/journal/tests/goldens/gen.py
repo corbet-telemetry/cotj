@@ -31,7 +31,9 @@ recs["evidence_lost_gap"] = {**common("evidence_lost","writer",14), "lost":{"sto
   "why":"never arrived","found_at_ns":"1766102400400000000"}
 recs["conflict"] = {**common("conflict","writer",15), "subject":{"producer":"r","service":"infra.node@production/host:fra-0","producer_seq":7},
   "original_hash":H("a"),"conflicting_hash":H("b")}
-recs["episode_sealed"] = {**common("episode_sealed","r",8), "first_index":100,"last_index":140,"summary":"degraded then recovered","bundle_hash":H("d")}
+# an episode is sealed under its own service key, in the same (r, service) space as its verdicts
+# (the verdict golden above is number 7 of that space)
+recs["episode_sealed"] = {**common("episode_sealed","r",8), "service":"infra.node@production/host:fra-0", "first_index":100,"last_index":140,"summary":"degraded then recovered","bundle_hash":H("d")}
 for name, rec in recs.items():
     b = json.dumps(rec, sort_keys=True, separators=(",",":"), ensure_ascii=False).encode()
     open(f"{out}/{name}.json","wb").write(b)
