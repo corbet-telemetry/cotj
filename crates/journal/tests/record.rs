@@ -164,7 +164,7 @@ fn refuses_what_the_cut_forbids() {
         (
             "wrong schema",
             mutate("verdict", |v| {
-                v["schema"] = "corbet.cot.journal.record/2".into()
+                v["schema"] = "corbet.cot.journal.record/2.0".into()
             }),
         ),
         (
@@ -547,8 +547,15 @@ fn newtype_deserialisers_are_strict_on_their_own() {
     ] {
         assert!(!de::<Nanos>(bad), "{bad}");
     }
-    assert!(de::<Schema>("\"corbet.cot.journal.record/1\""));
-    for bad in ["\"corbet.cot.journal.record/2\"", "\"\"", "\"x\"", "1"] {
+    assert!(de::<Schema>("\"corbet.cot.journal.record/1.0\""));
+    for bad in [
+        "\"corbet.cot.journal.record/1\"",
+        "\"corbet.cot.journal.record/1.1\"",
+        "\"corbet.cot.journal.record/2.0\"",
+        "\"\"",
+        "\"x\"",
+        "1",
+    ] {
         assert!(!de::<Schema>(bad), "{bad}");
     }
     assert!(de::<Hex32>(&format!("\"{}\"", "ab".repeat(32))));

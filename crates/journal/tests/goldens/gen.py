@@ -5,7 +5,7 @@ import json, hashlib, sys
 out = sys.argv[1]
 H = lambda c: c * 64
 common = lambda kind, producer, seq, **kw: dict(
-    schema="corbet.cot.journal.record/1", kind=kind, producer=producer, producer_seq=seq,
+    schema="corbet.cot.journal.record/1.0", kind=kind, producer=producer, producer_seq=seq,
     at_ns="1766102400000000000", recorded_at_ns="1766102400500000000", refs=[], **kw)
 recs = {}
 recs["verdict"] = {**common("verdict","r",7), "service":"infra.node@production/host:fra-0", "from":"healthy","to":"degraded",

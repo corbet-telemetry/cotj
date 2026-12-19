@@ -1,1 +1,1 @@
-{"actor":"actor-17","at_ns":"1766102400000000000","decided":"close after review","effect":"closes","incident_id":"inc-3","kind":"decision","producer":"decide","producer_seq":1,"recorded_at_ns":"1766102400500000000","refs":[],"schema":"corbet.cot.journal.record/1"}
+{"actor":"actor-17","at_ns":"1766102400000000000","decided":"close after review","effect":"closes","incident_id":"inc-3","kind":"decision","producer":"decide","producer_seq":1,"recorded_at_ns":"1766102400500000000","refs":[],"schema":"corbet.cot.journal.record/1.0"}

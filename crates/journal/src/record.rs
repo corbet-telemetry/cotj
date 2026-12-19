@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 pub const MAX_RECORD_BYTES: usize = 65535;
 
 /// The value of the `schema` field.
-pub const SCHEMA: &str = "corbet.cot.journal.record/1";
+pub const SCHEMA: &str = "corbet.cot.journal.record/1.0";
 
 /// Why a record was refused.
 #[derive(Debug, thiserror::Error)]
