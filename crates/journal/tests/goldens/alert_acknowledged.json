@@ -1,0 +1,1 @@
+{"alert_id":"a-100","at_ns":"1766102400000000000","event":{"by":"actor-17","type":"acknowledged"},"kind":"alert","producer":"n","producer_seq":2,"recorded_at_ns":"1766102400500000000","refs":[],"schema":"corbet.cot.journal.record/1"}

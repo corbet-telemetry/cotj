@@ -25,4 +25,10 @@ Not stated in the letter table. A fixture is recorded input with the expected ou
 
 ## State
 
-Empty of code. The letter table was signed off on 2026-12-19; this repository holds no code yet.
+Slice J1 (cut `COT-J-CUT.md` v2.1, section 6): the `journal` crate holds the record types of cut 1.1 and 1.2 in RFC 8785 canonical JSON (refusing records over 65535 bytes with `E-JOURNAL-SIZE`), the RFC 6962 / C2SP tlog-tiles Merkle tree, and inclusion and consistency proofs with their verifiers. No tiles, files or network yet (J2 and later).
+
+Notes:
+
+- Nanosecond timestamps are decimal strings and every other integer is at most 2^53 - 1, because JCS numbers are doubles.
+- Hashing is implemented here (about 100 lines, over stored subtree hashes, so tiles can be cut from it later). The `ct-merkle` crate is a dev-dependency only: an independent oracle and the source of the transparency-dev known-answer vectors.
+- Golden records are generated independently by `crates/journal/tests/goldens/gen.py`.

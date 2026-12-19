@@ -1,0 +1,1 @@
+{"at_ns":"1766102400000000000","from":null,"generation":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","kind":"verdict","producer":"r","producer_seq":1,"reason":"first observation","recorded_at_ns":"1766102400500000000","refs":[],"schema":"corbet.cot.journal.record/1","service":"infra.node@production/host:fra-0","to":"unknown"}
