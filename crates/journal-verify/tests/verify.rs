@@ -273,12 +273,54 @@ fn note(signer: &Ed25519Signer, origin: &str, size: u64, root: Hash) -> String {
     )
 }
 
+/// The report on a tile fixture (opaque entries, so records are not checked).
+fn tiles_report(dir: &Path) -> journal_verify::Report {
+    verify(
+        &DirSource(dir.to_path_buf()),
+        &config(&golden_signer(), false),
+    )
+    .unwrap()
+}
+
 #[test]
 fn a_rolled_back_checkpoint() {
-    // `checkpoint` is an older size while a newer per-size checkpoint exists
+    // `checkpoint` is two or more sizes behind the per-size checkpoints that exist
     let dir = golden("rolled-back");
+    fs::copy(dir.join("checkpoints/100"), dir.join("checkpoint")).unwrap();
+    let r = tiles_report(&dir);
+    assert_eq!(r.reasons(), [RolledBack]);
+    assert!(r.notes.is_empty());
+}
+
+#[test]
+fn exactly_one_checkpoint_ahead_is_an_incomplete_signing_and_stays_consistent() {
+    // a crash after `checkpoints/600` and before `checkpoint` was replaced
+    let dir = golden("signing-incomplete");
     fs::copy(dir.join("checkpoints/257"), dir.join("checkpoint")).unwrap();
-    assert_eq!(run(&dir, false), [RolledBack]);
+    let r = tiles_report(&dir);
+    assert!(r.findings.is_empty(), "{:?}", r.findings);
+    assert_eq!(r.exit_code(), 0);
+    assert_eq!(r.size, Some(600));
+    assert_eq!(r.notes.len(), 1);
+    assert_eq!(r.notes[0].reason, SigningIncomplete);
+    assert!(
+        r.notes[0].detail.contains("checkpoints/600"),
+        "{}",
+        r.notes[0].detail
+    );
+
+    // the very first signing: the per-size file is there, `checkpoint` never was
+    let dir = golden("signing-incomplete-first");
+    for n in [1, 100, 256, 257] {
+        fs::remove_file(dir.join(format!("checkpoints/{n}"))).unwrap();
+    }
+    fs::remove_file(dir.join("checkpoint")).unwrap();
+    let r = tiles_report(&dir);
+    assert!(r.findings.is_empty(), "{:?}", r.findings);
+    assert_eq!(r.notes.len(), 1);
+
+    // a complete pair says nothing
+    assert!(tiles_report(&golden("signing-complete")).notes.is_empty());
 }
 
 /// A source whose `checkpoint` has the given versions, oldest first.
@@ -818,6 +860,7 @@ fn reason_spellings_are_a_stable_interface() {
             "record_invalid",
             "producer_seq_gap",
             "producer_seq_repeat",
+            "signing_incomplete",
         ]
     );
     assert_eq!(RolledBack.to_string(), "rolled_back");

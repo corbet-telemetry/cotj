@@ -60,6 +60,9 @@ fn main() -> ExitCode {
             for f in &report.findings {
                 println!("{}\t{}", f.reason, f.detail);
             }
+            for n in &report.notes {
+                println!("{}\t{}", n.reason, n.detail);
+            }
             for g in &report.recorded_gaps {
                 println!("recorded_gap\t{g}");
             }

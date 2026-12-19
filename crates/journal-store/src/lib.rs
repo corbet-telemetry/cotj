@@ -17,6 +17,7 @@
 use journal::note::{Checkpoint, NoteError, NoteSigner, sign_checkpoint};
 use journal::tile::{self, BundleError, Kind, TILE_WIDTH, TileId};
 use journal::{Hash, ProofError, Tree, leaf_hash};
+use std::cell::Cell;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -63,6 +64,45 @@ pub enum StoreError {
     /// There is no head yet, so there is nothing to sign.
     #[error("the log is empty: there is no head to sign")]
     NoHead,
+    /// A fault armed with [`FsLog::inject_fault`] stopped the writer here (tests only).
+    #[error("injected fault: {0:?}")]
+    Injected(Fault),
+}
+
+/// Which write of an operation a [`Fault`] stops at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// The n-th file of the next `append` (0-based), in the order of cut 2.2: entry bundles
+    /// first, then hash tiles from level 0 up. Not the head.
+    File(usize),
+    /// The head file of the next `append`.
+    Head,
+    /// `checkpoints/<size>` of the next `sign_head`.
+    PerSizeCheckpoint,
+    /// `checkpoint` of the next `sign_head`.
+    CurrentCheckpoint,
+}
+
+/// How far a write got when the writer stopped, which is what a crash or power loss leaves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Point {
+    /// The temporary file holds half the bytes and was not synced; nothing else happened.
+    MidTmp,
+    /// The temporary file is complete and synced; it was not renamed.
+    TmpSynced,
+    /// The file was renamed into place; its directory was not synced.
+    Renamed,
+}
+
+/// A stop of the writer at a named step. A test seam for the crash tests: the operation returns
+/// [`StoreError::Injected`] and leaves the disk exactly as a crash at that step would; the test
+/// then drops the log (the crash) and opens it again (the restart).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fault {
+    /// Which write.
+    pub target: Target,
+    /// How far it got.
+    pub point: Point,
 }
 
 fn io_err(path: &Path) -> impl FnOnce(io::Error) -> StoreError + '_ {
@@ -89,6 +129,7 @@ pub struct FsLog {
     /// The entries of the last, possibly partial, bundle (from index `size - size % 256`).
     tail: Vec<Vec<u8>>,
     head: Option<Head>,
+    fault: Cell<Option<Fault>>,
     _lock: File,
 }
 
@@ -113,18 +154,41 @@ fn create_dirs(dir: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// Write `bytes` to `path` through a temporary name: fsync, rename, fsync the directory.
-fn write_durable(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+/// Write `bytes` to `path` through a temporary name: fsync, rename, fsync the directory. With
+/// `stop`, do only the steps up to that point and fail with [`StoreError::Injected`].
+fn write_durable(path: &Path, bytes: &[u8], stop: Option<Fault>) -> Result<(), StoreError> {
+    let at = |p: Point| stop.filter(|f| f.point == p);
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     create_dirs(dir)?;
     let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
     tmp_name.push(".tmp");
     let tmp = dir.join(tmp_name);
     let mut f = File::create(&tmp).map_err(io_err(&tmp))?;
+    if let Some(fault) = at(Point::MidTmp) {
+        f.write_all(&bytes[..bytes.len() / 2])
+            .map_err(io_err(&tmp))?;
+        return Err(StoreError::Injected(fault));
+    }
     f.write_all(bytes).map_err(io_err(&tmp))?;
     f.sync_all().map_err(io_err(&tmp))?;
+    if let Some(fault) = at(Point::TmpSynced) {
+        return Err(StoreError::Injected(fault));
+    }
     fs::rename(&tmp, path).map_err(io_err(path))?;
+    if let Some(fault) = at(Point::Renamed) {
+        return Err(StoreError::Injected(fault));
+    }
     fsync_dir(dir)
+}
+
+/// Whether a log of `size` entries holds all the hashes (or entries) of this tile or bundle.
+fn covered(id: &TileId, size: u64) -> bool {
+    let level = match id.kind {
+        Kind::Entries => 0,
+        Kind::Hashes(l) => u32::from(l),
+    };
+    let count = size.checked_shr(8 * level).unwrap_or(0);
+    id.width >= 1 && id.index.saturating_mul(TILE_WIDTH) + u64::from(id.width) <= count
 }
 
 impl FsLog {
@@ -150,13 +214,31 @@ impl FsLog {
             tree: Tree::new(),
             tail: Vec::new(),
             head: None,
+            fault: Cell::new(None),
             _lock: lock,
         };
-        if let Some(head) = log.read_head()? {
+        let head = log.read_head()?;
+        log.check_head_against_signed(head.as_ref())?;
+        log.discard_beyond(head.as_ref().map_or(0, |h| h.size))?;
+        if let Some(head) = head {
             log.rebuild(&head)?;
+            log.verify_tiles(&head)?;
             log.head = Some(head);
         }
         Ok(log)
+    }
+
+    /// Arm a fault for the next operation it names (a test seam, see [`Fault`]). It stays armed
+    /// until it fires.
+    pub fn inject_fault(&self, fault: Fault) {
+        self.fault.set(Some(fault));
+    }
+
+    /// The armed fault if it names `target`; it is then disarmed.
+    fn armed(&self, target: Target) -> Option<Fault> {
+        let fault = self.fault.get().filter(|f| f.target == target)?;
+        self.fault.set(None);
+        Some(fault)
     }
 
     /// The durable head this writer last read or wrote.
@@ -167,6 +249,167 @@ impl FsLog {
     /// The in-memory tree (for proofs).
     pub fn tree(&self) -> &Tree {
         &self.tree
+    }
+
+    /// A signed checkpoint says how much the log held when it was signed. A head that is missing
+    /// or smaller than that is not a crash (a crash never loses a durable head, and signing is
+    /// from the durable head): the head file was lost or replaced. Refuse to open, and above all
+    /// delete nothing: the tiles are the evidence.
+    fn check_head_against_signed(&self, head: Option<&Head>) -> Result<(), StoreError> {
+        let dir = self.dir.join("checkpoints");
+        let rd = match fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(io_err(&dir)(e)),
+        };
+        let mut newest_signed = 0;
+        for entry in rd {
+            let entry = entry.map_err(io_err(&dir))?;
+            if let Some(size) = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse::<u64>().ok())
+            {
+                newest_signed = newest_signed.max(size);
+            }
+        }
+        let size = head.map_or(0, |h| h.size);
+        if size < newest_signed {
+            return Err(StoreError::Inconsistent(format!(
+                "{} the head, but a checkpoint of size {newest_signed} was signed; nothing was deleted",
+                if head.is_some() {
+                    "an older size is in"
+                } else {
+                    "there is no file for"
+                }
+            )));
+        }
+        Ok(())
+    }
+
+    /// Restart rule (cut 2.2, J6-b): delete every temporary file and every tile or bundle that
+    /// reaches beyond a log of `size` entries. A crash leaves such files (a batch written up to
+    /// the tiles but not to the head); a later append of another width would not overwrite them,
+    /// and they hold hashes of entries nobody was told were stored. Tiles and bundles of older,
+    /// smaller heads (`.p/<w>` with `w` still within the head) are kept: signed checkpoints of
+    /// those sizes need them.
+    fn discard_beyond(&self, size: u64) -> Result<(), StoreError> {
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), StoreError> {
+            let rd = match fs::read_dir(dir) {
+                Ok(rd) => rd,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(io_err(dir)(e)),
+            };
+            for entry in rd {
+                let entry = entry.map_err(io_err(dir))?;
+                let path = entry.path();
+                // never follow or delete through a symbolic link
+                match entry.file_type().map_err(io_err(&path))? {
+                    t if t.is_symlink() => {}
+                    t if t.is_dir() => walk(&path, out)?,
+                    _ => out.push(path),
+                }
+            }
+            Ok(())
+        }
+        let mut files = Vec::new();
+        walk(&self.dir, &mut files)?;
+        for path in files {
+            let Ok(rel) = path.strip_prefix(&self.dir) else {
+                continue;
+            };
+            let rel = rel.to_string_lossy().replace('\\', "/");
+            let stale =
+                rel.ends_with(".tmp") || TileId::parse(&rel).is_some_and(|id| !covered(&id, size));
+            if !stale {
+                continue;
+            }
+            fs::remove_file(&path).map_err(io_err(&path))?;
+            if let Some(dir) = path.parent() {
+                // A partial tile's directory (`<n>.p`) is left empty by its last file.
+                if dir.extension().is_some_and(|e| e == "p") && fs::remove_dir(dir).is_ok() {
+                    if let Some(parent) = dir.parent() {
+                        fsync_dir(parent)?;
+                    }
+                } else {
+                    fsync_dir(dir)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Restart rule (cut 2.2, J6-a): every tile and bundle the head covers must exist and be what
+    /// the tree built from the level 0 tiles says it is, at every level, including the older
+    /// partial tiles that are still on disk.
+    fn verify_tiles(&self, head: &Head) -> Result<(), StoreError> {
+        for id in tile::all_for_size(head.size) {
+            let path = self.dir.join(id.path());
+            if !path.is_file() {
+                return Err(StoreError::Inconsistent(format!(
+                    "{} is missing",
+                    path.display()
+                )));
+            }
+        }
+        for id in self.covered_files(head.size)? {
+            let bytes = self.read(&id)?;
+            let path = self.dir.join(id.path());
+            let bad = |what: &str| StoreError::Inconsistent(format!("{}: {what}", path.display()));
+            match id.kind {
+                Kind::Hashes(_) => {
+                    if tile::hash_tile(&self.tree, &id)? != bytes {
+                        return Err(bad("is not what the tree says"));
+                    }
+                }
+                Kind::Entries => {
+                    let entries = tile::decode_bundle(&bytes)?;
+                    if entries.len() != usize::from(id.width) {
+                        return Err(bad("has the wrong number of entries"));
+                    }
+                    for (i, e) in entries.into_iter().enumerate() {
+                        let at = id.index * TILE_WIDTH + i as u64;
+                        if leaf_hash(e) != self.tree.leaf_hash_at(at)? {
+                            return Err(bad(&format!("entry {at} does not match its leaf hash")));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Every tile or bundle file on disk that a log of `size` entries covers (the current ones and
+    /// the older partial widths).
+    fn covered_files(&self, size: u64) -> Result<Vec<TileId>, StoreError> {
+        let mut ids = Vec::new();
+        let tile_dir = self.dir.join("tile");
+        let mut stack = vec![tile_dir];
+        while let Some(dir) = stack.pop() {
+            let rd = match fs::read_dir(&dir) {
+                Ok(rd) => rd,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(io_err(&dir)(e)),
+            };
+            for entry in rd {
+                let entry = entry.map_err(io_err(&dir))?;
+                let path = entry.path();
+                let kind = entry.file_type().map_err(io_err(&path))?;
+                if kind.is_symlink() {
+                    continue;
+                }
+                if kind.is_dir() {
+                    stack.push(path);
+                } else if let Ok(rel) = path.strip_prefix(&self.dir)
+                    && let Some(id) = TileId::parse(&rel.to_string_lossy())
+                    && covered(&id, size)
+                {
+                    ids.push(id);
+                }
+            }
+        }
+        ids.sort_by_key(|id| id.path());
+        Ok(ids)
     }
 
     /// Call `f(index, entry)` for every entry of the log, in order, reading the entry bundles from
@@ -327,8 +570,8 @@ impl FsLog {
             };
             files.push((self.dir.join(id.path()), bytes));
         }
-        for (path, bytes) in &files {
-            write_durable(path, bytes)?;
+        for (n, (path, bytes)) in files.iter().enumerate() {
+            write_durable(path, bytes, self.armed(Target::File(n)))?;
         }
         let head = Head {
             size: new,
@@ -352,7 +595,11 @@ impl FsLog {
             root: new.root,
         }
         .text();
-        write_durable(&self.dir.join("head"), text.as_bytes())
+        write_durable(
+            &self.dir.join("head"),
+            text.as_bytes(),
+            self.armed(Target::Head),
+        )
     }
 
     /// Sign the durable head and publish it: `checkpoints/<size>` (written once) and then
@@ -371,12 +618,18 @@ impl FsLog {
         match fs::read(&per_size) {
             Ok(existing) if existing == note.as_bytes() => {}
             Ok(_) => return Err(StoreError::CheckpointExists(head.size)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                write_durable(&per_size, note.as_bytes())?
-            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => write_durable(
+                &per_size,
+                note.as_bytes(),
+                self.armed(Target::PerSizeCheckpoint),
+            )?,
             Err(e) => return Err(io_err(&per_size)(e)),
         }
-        write_durable(&self.dir.join("checkpoint"), note.as_bytes())?;
+        write_durable(
+            &self.dir.join("checkpoint"),
+            note.as_bytes(),
+            self.armed(Target::CurrentCheckpoint),
+        )?;
         Ok(note)
     }
 }

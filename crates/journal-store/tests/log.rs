@@ -284,7 +284,9 @@ fn files_beyond_the_head_never_change_what_reopening_reads() {
     fs::write(dir.join("tile/0/000.p/15"), vec![0u8; 15 * 32]).unwrap();
     let mut log = FsLog::open(&dir, &origin_t()).unwrap();
     assert_eq!(log.head().unwrap().size, 10);
-    // appending the same 5 entries overwrites the orphan with the real tile
+    // restart deleted the orphan tile beyond the head (J6-b)
+    assert!(!dir.join("tile/0/000.p/15").exists());
+    // appending the same 5 entries writes the real tile
     log.append(&batch(10, 15)).unwrap();
     assert_ne!(
         fs::read(dir.join("tile/0/000.p/15")).unwrap(),
@@ -366,6 +368,179 @@ fn open_refuses_tiles_that_do_not_match_the_head() {
         FsLog::open(&dir, &origin_t()),
         Err(StoreError::BadHead(_))
     ));
+}
+
+// ---- restart (J6) ----
+
+/// A log of 600 entries built in three batches (so older partial tiles stay on disk).
+fn log_600(name: &str) -> PathBuf {
+    let dir = scratch(name);
+    let mut log = FsLog::open(&dir, &origin_t()).unwrap();
+    log.append(&batch(0, 550)).unwrap();
+    log.append(&batch(550, 590)).unwrap();
+    log.append(&batch(590, 600)).unwrap();
+    dir
+}
+
+#[test]
+fn restart_deletes_everything_beyond_the_head_and_keeps_the_older_partials() {
+    let dir = log_600("restart-beyond");
+    let straight = files(&dir);
+    // the older partial tiles of the earlier heads are part of a straight log
+    assert!(
+        straight.contains_key("tile/0/002.p/38"),
+        "{:?}",
+        straight.keys()
+    );
+    assert!(straight.contains_key("tile/0/002.p/78"));
+
+    // what a crash leaves: tiles of a batch that never got its head (another width than the next
+    // append will write), tiles of levels the head does not reach yet, and temporary files
+    for stale in [
+        "tile/0/002.p/90",
+        "tile/entries/002.p/90",
+        "tile/0/003.p/5",
+        "tile/entries/003.p/5",
+        "tile/1/000.p/3",
+        "tile/2/000.p/1",
+        "head.tmp",
+        "checkpoint.tmp",
+        "checkpoints/600.tmp",
+        "tile/0/002.p/88.tmp",
+    ] {
+        let path = dir.join(stale);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"stale").unwrap();
+    }
+    let mut log = FsLog::open(&dir, &origin_t()).unwrap();
+    assert_eq!(
+        files(&dir),
+        straight,
+        "restart left a stale file or lost a good one"
+    );
+    assert!(
+        !dir.join("tile/0/003.p").exists(),
+        "an emptied .p directory stays"
+    );
+
+    // and the next append, of yet another width, gives the log a straight run would have
+    log.append(&batch(600, 610)).unwrap();
+    let straight_610 = scratch("restart-beyond-straight");
+    {
+        let mut log = FsLog::open(&straight_610, &origin_t()).unwrap();
+        log.append(&batch(0, 550)).unwrap();
+        log.append(&batch(550, 590)).unwrap();
+        log.append(&batch(590, 600)).unwrap();
+        log.append(&batch(600, 610)).unwrap();
+    }
+    assert_eq!(files(&dir), files(&straight_610));
+}
+
+#[test]
+fn restart_with_no_head_deletes_a_first_batch_that_never_got_one() {
+    let dir = scratch("restart-first");
+    {
+        let mut log = FsLog::open(&dir, &origin_t()).unwrap();
+        log.append(&batch(0, 5)).unwrap();
+    }
+    fs::remove_file(dir.join("head")).unwrap();
+    let mut log = FsLog::open(&dir, &origin_t()).unwrap();
+    assert!(log.head().is_none());
+    assert!(files(&dir).is_empty(), "{:?}", files(&dir).keys());
+    // a different first batch is written clean
+    log.append(&batch(100, 103)).unwrap();
+    assert_eq!(log.head().unwrap().size, 3);
+}
+
+#[test]
+fn a_lost_or_older_head_with_a_signed_checkpoint_beyond_it_is_refused_and_nothing_is_deleted() {
+    let make = |name: &str| {
+        let dir = scratch(name);
+        let mut log = FsLog::open(&dir, &origin_t()).unwrap();
+        log.append(&batch(0, 5)).unwrap();
+        let old_head = fs::read(dir.join("head")).unwrap();
+        log.append(&batch(5, 20)).unwrap();
+        log.sign_head(&fixture_signer()).unwrap();
+        (dir, old_head)
+    };
+    // the head file is gone, a signed checkpoint of 20 stands
+    let (dir, _) = make("head-lost");
+    let before = files(&dir);
+    fs::remove_file(dir.join("head")).unwrap();
+    let before: BTreeMap<_, _> = before.into_iter().filter(|(k, _)| k != "head").collect();
+    assert!(matches!(
+        FsLog::open(&dir, &origin_t()),
+        Err(StoreError::Inconsistent(_))
+    ));
+    assert_eq!(files(&dir), before, "a refused open deleted something");
+    // the head file was replaced by an older one
+    let (dir, old_head) = make("head-old");
+    let before = files(&dir);
+    fs::write(dir.join("head"), old_head).unwrap();
+    let before: BTreeMap<_, _> = before
+        .into_iter()
+        .map(|(k, v)| {
+            if k == "head" {
+                (k, fs::read(dir.join("head")).unwrap())
+            } else {
+                (k, v)
+            }
+        })
+        .collect();
+    assert!(matches!(
+        FsLog::open(&dir, &origin_t()),
+        Err(StoreError::Inconsistent(_))
+    ));
+    assert_eq!(files(&dir), before, "a refused open deleted something");
+    // with the right head back, it opens
+    let (dir, _) = make("head-fine");
+    assert_eq!(
+        FsLog::open(&dir, &origin_t()).unwrap().head().unwrap().size,
+        20
+    );
+}
+
+#[test]
+fn restart_does_not_follow_symbolic_links() {
+    let dir = log_600("restart-symlink");
+    let outside = scratch("restart-symlink-outside");
+    fs::write(outside.join("keep.tmp"), b"not ours").unwrap();
+    std::os::unix::fs::symlink(&outside, dir.join("tile/link")).unwrap();
+    FsLog::open(&dir, &origin_t()).unwrap();
+    assert_eq!(fs::read(outside.join("keep.tmp")).unwrap(), b"not ours");
+}
+
+#[test]
+fn open_checks_every_tile_the_head_covers_at_every_level() {
+    let corrupt = |name: &str, rel: &str, expect_missing: bool| {
+        let dir = log_600(name);
+        let path = dir.join(rel);
+        if expect_missing {
+            fs::remove_file(&path).unwrap();
+        } else {
+            let mut bytes = fs::read(&path).unwrap();
+            let at = bytes.len() / 2;
+            bytes[at] ^= 1;
+            fs::write(&path, bytes).unwrap();
+        }
+        let err = match FsLog::open(&dir, &origin_t()) {
+            Err(e) => e,
+            Ok(_) => panic!("{rel}: open accepted a damaged log"),
+        };
+        assert!(
+            matches!(err, StoreError::Inconsistent(_) | StoreError::Bundle(_)),
+            "{rel}: {err}"
+        );
+    };
+    // a level above 0 (never rewritten by a later append)
+    corrupt("lvl1-flip", "tile/1/000.p/2", false);
+    corrupt("lvl1-gone", "tile/1/000.p/2", true);
+    // a full entry bundle
+    corrupt("bundle-flip", "tile/entries/000", false);
+    corrupt("bundle-gone", "tile/entries/001", true);
+    // an older partial tile and bundle that a signed checkpoint of that size would need
+    corrupt("old-tile-flip", "tile/0/002.p/38", false);
+    corrupt("old-bundle-flip", "tile/entries/002.p/78", false);
 }
 
 // ---- signing ----

@@ -259,6 +259,12 @@ impl Intake {
         &self.log
     }
 
+    /// Arm a fault in the log's next write (a test seam for the crash tests, see
+    /// [`journal_store::Fault`]).
+    pub fn inject_fault(&self, fault: journal_store::Fault) {
+        self.log.inject_fault(fault);
+    }
+
     /// Missing numbers still inside their window: (producer, service, from, to), sorted.
     pub fn pending_gaps(&self) -> Vec<(Producer, String, u64, u64)> {
         let mut out: Vec<_> = self

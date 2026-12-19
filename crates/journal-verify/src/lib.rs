@@ -123,11 +123,16 @@ pub enum Reason {
     ProducerSeqGap,
     /// A producer's sequence number appears more than once.
     ProducerSeqRepeat,
+    /// A crash inside one signing left exactly one per-size checkpoint ahead of `checkpoint`
+    /// (the newest, a valid extension of everything before it). The one reason that is a note
+    /// ([`Report::notes`]) and not an inconsistency: the log is consistent and the next signing
+    /// completes the pair.
+    SigningIncomplete,
 }
 
 impl Reason {
     /// Every reason, in the order of the enum.
-    pub const ALL: [Reason; 23] = [
+    pub const ALL: [Reason; 24] = [
         Reason::CheckpointMissing,
         Reason::CheckpointMalformed,
         Reason::CheckpointSignature,
@@ -151,6 +156,7 @@ impl Reason {
         Reason::RecordInvalid,
         Reason::ProducerSeqGap,
         Reason::ProducerSeqRepeat,
+        Reason::SigningIncomplete,
     ];
 
     /// The stable spelling.
@@ -179,6 +185,7 @@ impl Reason {
             Reason::RecordInvalid => "record_invalid",
             Reason::ProducerSeqGap => "producer_seq_gap",
             Reason::ProducerSeqRepeat => "producer_seq_repeat",
+            Reason::SigningIncomplete => "signing_incomplete",
         }
     }
 }
@@ -223,6 +230,9 @@ pub struct Report {
     pub recorded_gaps: Vec<String>,
     /// Conflicts the writer recorded (a second record for one sequence number).
     pub conflicts: Vec<String>,
+    /// Things worth saying that leave the log consistent (only
+    /// [`Reason::SigningIncomplete`] today).
+    pub notes: Vec<Finding>,
 }
 
 impl Report {
@@ -348,23 +358,46 @@ pub fn verify(src: &dyn Source, cfg: &Config) -> io::Result<Report> {
                 signed.insert(l.size, l.clone());
             }
         }
-        if let Some((&top, _)) = signed.last_key_value()
-            && l.size < top
-        {
-            run.find(
-                Reason::RolledBack,
-                format!(
-                    "checkpoint has size {} but checkpoints/{top} exists",
-                    l.size
-                ),
-            );
-        }
     }
-    if latest.is_none() {
-        run.find(
+    // A crash inside one signing: the per-size checkpoint is written, `checkpoint` is not yet
+    // replaced. Exactly one per-size checkpoint ahead is that; two or more is a rollback.
+    let latest_size = latest.as_ref().map_or(0, |l| l.size);
+    let ahead: Vec<u64> = signed
+        .keys()
+        .copied()
+        .filter(|&n| n > latest_size)
+        .collect();
+    match (&latest, ahead.as_slice()) {
+        (_, []) => {
+            if latest.is_none() {
+                run.find(
+                    Reason::CheckpointMissing,
+                    "there is no readable checkpoint file",
+                );
+            }
+        }
+        (_, &[only]) => run.report.notes.push(Finding {
+            reason: Reason::SigningIncomplete,
+            detail: format!(
+                "checkpoints/{only} is written and checkpoint {}; the next signing completes it",
+                match &latest {
+                    Some(l) => format!("still has size {}", l.size),
+                    None => "does not exist yet".to_string(),
+                }
+            ),
+        }),
+        (Some(l), many) => run.find(
+            Reason::RolledBack,
+            format!(
+                "checkpoint has size {} but checkpoints/{} exists",
+                l.size,
+                many[many.len() - 1]
+            ),
+        ),
+        (None, _) => run.find(
             Reason::CheckpointMissing,
             "there is no readable checkpoint file",
-        );
+        ),
     }
 
     // 2. The durable head, where there is one (on srv): it may be ahead of the signed checkpoints.
