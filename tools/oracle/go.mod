@@ -1,6 +1,6 @@
 module cotj/oracle
 
-go 1.27.5
+go 1.27.4
 
 require (
 	github.com/transparency-dev/formats v0.1.1

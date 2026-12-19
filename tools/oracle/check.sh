@@ -12,6 +12,8 @@ trap 'rm -rf "$work"' EXIT
 mkdir -p "$work"
 # A module cache of our own: the shared one is read-only. Set COTJ_GOMODCACHE to keep it between runs.
 export GOMODCACHE=${COTJ_GOMODCACHE:-$work/gomod} GOFLAGS=-modcacherw
+# The Go in use is the one on PATH (nix pins it); never download a toolchain at run time.
+export GOTOOLCHAIN=local
 cd "$here"
 go build -o "$work/oracle" .
 
