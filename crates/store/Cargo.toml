@@ -1,5 +1,5 @@
 [package]
-name = "journal-store"
+name = "store"
 description = "cotj journal: the log on a filesystem (tiles, entry bundles, the durable head, checkpoints)"
 edition.workspace = true
 version.workspace = true

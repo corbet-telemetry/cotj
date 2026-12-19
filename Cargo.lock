@@ -85,6 +85,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
 
 [[package]]
+name = "cotj"
+version = "0.1.0"
+dependencies = [
+ "verify",
+]
+
+[[package]]
 name = "cpufeatures"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -258,6 +265,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "intake"
+version = "0.1.0"
+dependencies = [
+ "journal",
+ "serde",
+ "serde_json",
+ "serde_json_canonicalizer",
+ "sha2",
+ "store",
+ "thiserror",
+ "verify",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -285,52 +306,6 @@ dependencies = [
  "serde_json_canonicalizer",
  "sha2",
  "thiserror",
-]
-
-[[package]]
-name = "journal-intake"
-version = "0.1.0"
-dependencies = [
- "journal",
- "journal-store",
- "journal-verify",
- "serde",
- "serde_json",
- "serde_json_canonicalizer",
- "sha2",
- "thiserror",
-]
-
-[[package]]
-name = "journal-store"
-version = "0.1.0"
-dependencies = [
- "journal",
- "sha2",
- "thiserror",
-]
-
-[[package]]
-name = "journal-upload"
-version = "0.1.0"
-dependencies = [
- "journal",
- "roxmltree",
- "sha2",
- "thiserror",
- "ureq",
-]
-
-[[package]]
-name = "journal-verify"
-version = "0.1.0"
-dependencies = [
- "journal",
- "journal-store",
- "journal-upload",
- "serde_json",
- "sha2",
- "ureq",
 ]
 
 [[package]]
@@ -567,6 +542,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
+name = "store"
+version = "0.1.0"
+dependencies = [
+ "journal",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
 name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -633,6 +617,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
+name = "upload"
+version = "0.1.0"
+dependencies = [
+ "journal",
+ "roxmltree",
+ "sha2",
+ "thiserror",
+ "ureq",
+]
+
+[[package]]
 name = "ureq"
 version = "3.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -666,6 +661,18 @@ name = "utf8-zero"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b8c0a043c9540bae7c578c88f91dda8bd82e59ae27c21baca69c8b191aaf5a6e"
+
+[[package]]
+name = "verify"
+version = "0.1.0"
+dependencies = [
+ "journal",
+ "serde_json",
+ "sha2",
+ "store",
+ "upload",
+ "ureq",
+]
 
 [[package]]
 name = "wasi"

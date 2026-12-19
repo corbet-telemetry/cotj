@@ -1,6 +1,6 @@
-//! journal-verify: a good log and, for each way a log can be wrong, a bad fixture refused with its
+//! cotj verify: a good log and, for each way a log can be wrong, a bad fixture refused with its
 //! own reason. Tile fixtures are the J2 golden log (opaque entries, so records are not checked
-//! there); producer-sequence fixtures are logs of real records.
+//! there); producer_sequence fixtures are logs of real records.
 
 #![allow(clippy::unwrap_used)]
 
@@ -10,17 +10,16 @@ use journal::record::{
     Record, Ref, Schema, SeqKey, Text, Verdict, VerdictWord,
 };
 use journal::{Hash, Tree};
-use journal_store::FsLog;
-use journal_verify::{Config, DirSource, Reason, Source, verify};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use store::FsLog;
+use verify::{Config, DirSource, Reason, Source, verify};
 
 use Reason::*;
 
-const STORE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../journal-store/tests");
+const STORE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../store/tests");
 
 fn golden_origin() -> String {
     origin("test")
@@ -73,7 +72,7 @@ fn copy_dir(from: &Path, to: &Path) {
 /// A fresh copy of the golden log to damage.
 fn golden(name: &str) -> PathBuf {
     let dir = scratch(name);
-    copy_dir(&Path::new(STORE).join("golden-log"), &dir);
+    copy_dir(&Path::new(STORE).join("golden_log"), &dir);
     dir
 }
 
@@ -105,7 +104,7 @@ fn the_good_log_is_consistent() {
     assert_eq!(report.size, Some(600));
     let cp = Verifier::from_vkey(&golden_signer().vkey())
         .unwrap()
-        .open(&fs::read(Path::new(STORE).join("golden-log/checkpoint")).unwrap())
+        .open(&fs::read(Path::new(STORE).join("golden_log/checkpoint")).unwrap())
         .unwrap();
     assert_eq!(report.root, Some(cp.root));
 }
@@ -274,7 +273,7 @@ fn note(signer: &Ed25519Signer, origin: &str, size: u64, root: Hash) -> String {
 }
 
 /// The report on a tile fixture (opaque entries, so records are not checked).
-fn tiles_report(dir: &Path) -> journal_verify::Report {
+fn tiles_report(dir: &Path) -> verify::Report {
     verify(
         &DirSource(dir.to_path_buf()),
         &config(&golden_signer(), false),
@@ -534,7 +533,7 @@ fn lost(seq: u64, producer: Producer, service: &str, from: u64, to: u64) -> Vec<
         seq,
         Body::EvidenceLost(EvidenceLost {
             lost: Ref {
-                store: Ident::new("journal-evidence").unwrap(),
+                store: Ident::new("journal_evidence").unwrap(),
                 from_ns: None,
                 to_ns: None,
                 hash: Hex32(Hash([3; 32])),
@@ -639,7 +638,7 @@ fn a_gap_and_a_repeat_in_different_sequences() {
     assert_eq!(run(&dir, true), [ProducerSeqRepeat, ProducerSeqGap]);
 }
 
-fn report_of(dir: &Path) -> journal_verify::Report {
+fn report_of(dir: &Path) -> verify::Report {
     verify(
         &DirSource(dir.to_path_buf()),
         &config(&golden_signer(), true),
@@ -869,14 +868,13 @@ fn reason_spellings_are_a_stable_interface() {
 }
 
 fn binary(args: &[&str]) -> (i32, String, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_journal-verify"))
-        .args(args)
-        .output()
-        .unwrap();
+    let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = verify::cli::run(&args, &|_| None, &mut out, &mut err);
     (
-        out.status.code().unwrap(),
-        String::from_utf8(out.stdout).unwrap(),
-        String::from_utf8(out.stderr).unwrap(),
+        i32::from(code),
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
     )
 }
 

@@ -1,5 +1,5 @@
 [package]
-name = "journal-upload"
+name = "upload"
 description = "cotj journal: the object-store upload (cut 3): growth between signed sizes, tiles before checkpoints, versioned keys"
 edition.workspace = true
 version.workspace = true

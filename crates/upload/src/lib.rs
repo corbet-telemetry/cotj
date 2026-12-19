@@ -1,4 +1,4 @@
-//! `journal-upload`: the journal's copy off the machine (cut 3, slice J4).
+//! `upload`: the journal's copy off the machine (cut 3, slice J4).
 //!
 //! | Module | Content |
 //! |---|---|
@@ -7,7 +7,7 @@
 //! | `sigv4` | the signature, tested against the AWS documentation's vector |
 //! | `upload` | [`Uploader`]: growth between signed sizes, tiles before checkpoints |
 //!
-//! `journal-verify` reads the uploaded store through `ObjectSource`, which wraps any
+//! `verify` reads the uploaded store through `ObjectSource`, which wraps any
 //! [`ObjectStore`].
 
 pub mod s3;

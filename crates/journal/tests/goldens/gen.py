@@ -12,7 +12,7 @@ common = lambda kind, producer, seq, **kw: dict(
 recs = {}
 recs["verdict"] = {**common("verdict","r",7), "service":"infra.node@production/host:fra-0", "from":"healthy","to":"degraded",
   "reason":"heartbeat missed: \"quorum\" \\ lost \u00e9\u20ac","generation":H("e"),
-  "refs":[{"store":"journal-evidence","from_ns":"1766102300000000000","to_ns":"1766102400000000000","hash":H("a")}]}
+  "refs":[{"store":"journal_evidence","from_ns":"1766102300000000000","to_ns":"1766102400000000000","hash":H("a")}]}
 recs["verdict_first"] = {**common("verdict","r",1), "service":"infra.node@production/host:fra-0", "from":None,"to":"unknown",
   "reason":"first observation","generation":H("e")}
 recs["rules_in_force"] = {**common("rules_in_force","p",3), "generation":H("f"),"applied_to":"e2-micro","applied_at_ns":"1766102400100000000",
@@ -24,9 +24,9 @@ recs["level"] = {**common("level","q",5), "action":"grant","actor":"actor-17","l
   "sensitivity":"personal","grant_id":"g-5"}
 recs["decision"] = {**common("decision","decide",1), "actor":"actor-17","decided":"close after review","incident_id":"inc-3","effect":"closes"}
 recs["observed_elsewhere"] = {**common("observed_elsewhere","writer",12), "source":"relay","observation_hash":H("b")}
-recs["evidence_lost"] = {**common("evidence_lost","writer",13), "lost":{"store":"journal-evidence","hash":H("c")},
+recs["evidence_lost"] = {**common("evidence_lost","writer",13), "lost":{"store":"journal_evidence","hash":H("c")},
   "why":"expired","found_at_ns":"1766102400400000000"}
-recs["evidence_lost_gap"] = {**common("evidence_lost","writer",14), "lost":{"store":"journal-evidence","hash":H("c")},
+recs["evidence_lost_gap"] = {**common("evidence_lost","writer",14), "lost":{"store":"journal_evidence","hash":H("c")},
   "gap":{"producer":"r","service":"infra.node@production/host:fra-0","from_seq":3,"to_seq":5},
   "why":"never arrived","found_at_ns":"1766102400400000000"}
 recs["conflict"] = {**common("conflict","writer",15), "subject":{"producer":"r","service":"infra.node@production/host:fra-0","producer_seq":7},

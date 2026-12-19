@@ -1,4 +1,4 @@
-//! Slice J4: the object-store upload and `journal-verify` over the uploaded store.
+//! Slice J4: the object-store upload and `cotj verify` over the uploaded store.
 //!
 //! Every case runs over the in-memory fake, and again over a real S3-compatible server (MinIO,
 //! started locally with versioning and a compliance-mode object lock) when `COT_MINIO_BIN` names
@@ -13,11 +13,6 @@ use journal::record::{
     Body, Hex32, Ident, JsInt, Nanos, Producer, Record, Schema, Text, Verdict, VerdictWord,
 };
 use journal::tile;
-use journal_store::FsLog;
-use journal_upload::{
-    FailAfter, MemStore, ObjectStore, S3Config, S3Store, StoreError, UploadError, Uploader,
-};
-use journal_verify::{Config, ObjectSource, Reason, verify};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::net::TcpListener;
@@ -25,6 +20,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+use store::FsLog;
+use upload::{
+    FailAfter, MemStore, ObjectStore, S3Config, S3Store, StoreError, UploadError, Uploader,
+};
+use verify::{Config, ObjectSource, Reason, verify};
 
 fn log_origin() -> String {
     origin("test")
@@ -132,14 +132,14 @@ impl Local {
     }
 }
 
-fn clean<S: ObjectStore>(store: &S) -> journal_verify::Report {
+fn clean<S: ObjectStore>(store: &S) -> verify::Report {
     let report = verify(&ObjectSource(store), &config()).unwrap();
     assert!(report.findings.is_empty(), "{:?}", report.findings);
     report
 }
 
 /// The per-size checkpoints reported as `signing_incomplete` notes.
-fn incomplete(report: &journal_verify::Report) -> Vec<String> {
+fn incomplete(report: &verify::Report) -> Vec<String> {
     report
         .notes
         .iter()
@@ -460,7 +460,7 @@ fn a_second_upload_of_a_key_is_a_new_version_never_a_lost_one() {
     });
 }
 
-/// With the versioned store, journal-verify checks EVERY `checkpoint` version: it needs its
+/// With the versioned store, cotj verify checks EVERY `checkpoint` version: it needs its
 /// per-size file and must be a prefix of the tree; their order shows a rollback.
 #[test]
 fn every_checkpoint_version_is_checked() {
@@ -866,29 +866,41 @@ fn the_command_line_reads_the_object_store() {
     local.step(300);
     local.uploader(&remote).upload().unwrap();
     let run = |remote_prefix: &str| {
-        Command::new(env!("CARGO_BIN_EXE_journal-verify"))
-            .args(["--vkey", &signer().vkey()])
-            .args(["--s3", &format!("http://127.0.0.1:{}", minio.port)])
-            .args(["--bucket", BUCKET])
-            .args(["--prefix", remote_prefix])
-            .env("COT_S3_ACCESS_KEY", ACCESS)
-            .env("COT_S3_SECRET_KEY", SECRET)
-            .output()
-            .unwrap()
+        let args: Vec<String> = [
+            "--vkey",
+            &signer().vkey(),
+            "--s3",
+            &format!("http://127.0.0.1:{}", minio.port),
+            "--bucket",
+            BUCKET,
+            "--prefix",
+            remote_prefix,
+        ]
+        .iter()
+        .map(|a| (*a).to_string())
+        .collect();
+        let env = |name: &str| match name {
+            "COT_S3_ACCESS_KEY" => Some(ACCESS.to_string()),
+            "COT_S3_SECRET_KEY" => Some(SECRET.to_string()),
+            _ => None,
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = verify::cli::run(&args, &env, &mut out, &mut err);
+        (code, String::from_utf8(out).unwrap())
     };
-    let out = run("cli-log");
-    assert_eq!(out.status.code(), Some(0), "{out:?}");
-    assert!(String::from_utf8_lossy(&out.stdout).contains("consistent\tsize 300"));
+    let (code, out) = run("cli-log");
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("consistent\tsize 300"));
     // the writer (or whoever holds its credential) uploads an altered tile as a new version
     let mut tile = local.file("tile/0/000");
     tile[40] ^= 1;
     remote.put("tile/0/000", &tile).unwrap();
-    let out = run("cli-log");
-    assert_eq!(out.status.code(), Some(1), "{out:?}");
-    assert!(String::from_utf8_lossy(&out.stdout).contains("root_mismatch"));
+    let (code, out) = run("cli-log");
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("root_mismatch"));
     // a prefix with nothing in it has no checkpoint
-    let out = run("nothing-here");
-    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let (code, out) = run("nothing-here");
+    assert_eq!(code, 1, "{out}");
 }
 
 /// The store the evidence needs: versioning and a compliance-mode lock. A version of an uploaded

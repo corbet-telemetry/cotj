@@ -1,4 +1,4 @@
-//! `journal-verify`: is this log consistent?
+//! `verify`: is this log consistent? (The command is `cotj verify`; see [`cli`].)
 //!
 //! The tree size and root always come from a signed checkpoint (or, on srv, the durable head),
 //! never from a proof: an RFC 6962 proof cannot bind the size by itself. From that claim the
@@ -6,18 +6,20 @@
 //! other tile and every older checkpoint against it, and checks the producers' sequences.
 //!
 //! Every finding carries a [`Reason`] whose [`Reason::as_str`] spelling is stable: other programs
-//! match on it. Exit codes of the binary: 0 consistent, 1 inconsistent, 2 unreadable (an I/O error
+//! match on it. Exit codes of the command: 0 consistent, 1 inconsistent, 2 unreadable (an I/O error
 //! other than a missing file; a missing file the log needs is a finding, not an I/O error).
+
+pub mod cli;
 
 use journal::note::{Checkpoint, NoteError, Verifier};
 use journal::record::{Body, Producer};
 use journal::tile::{self, Kind, TILE_WIDTH, TileId};
 use journal::{Hash, Record, Tree, leaf_hash};
-use journal_upload::ObjectStore;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
+use upload::ObjectStore;
 
 /// How many path components (groups of three digits) the name of tile index `i` has.
 fn depth(mut i: u64) -> usize {

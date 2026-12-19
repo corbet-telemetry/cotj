@@ -81,7 +81,7 @@ pub struct Uploaded {
 pub struct Uploader<'a, S: ObjectStore> {
     /// The store.
     pub store: &'a S,
-    /// The log directory on srv (`journal-store`'s layout).
+    /// The log directory on srv (`store`'s layout).
     pub dir: PathBuf,
     /// The log's key: both checkpoints are read through it.
     pub verifier: Verifier,

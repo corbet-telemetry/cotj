@@ -2,7 +2,7 @@
 //! them to the log and acknowledges each one once the local, unsigned head that covers it is
 //! durable.
 //!
-//! * [`Intake`] is the single writer's state machine. It owns the [`FsLog`](journal_store::FsLog)
+//! * [`Intake`] is the single writer's state machine. It owns the [`FsLog`](store::FsLog)
 //!   and knows, per sequence space (producer, service), which numbers are in the log.
 //! * [`server`] puts it behind a local Unix socket speaking one JSON line per request and per
 //!   response (`corbet.cot.journal.append/1.0`, see [`wire`]).
@@ -26,10 +26,10 @@ use journal::record::{
     Body, Conflict, EvidenceLost, Gap, Hex32, Ident, JsInt, Nanos, Producer, Record, RecordError,
     Ref, Schema, SeqKey, Text,
 };
-use journal_store::{FsLog, StoreError};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
+use store::{FsLog, StoreError};
 
 pub mod server;
 pub mod wire;
@@ -260,8 +260,8 @@ impl Intake {
     }
 
     /// Arm a fault in the log's next write (a test seam for the crash tests, see
-    /// [`journal_store::Fault`]).
-    pub fn inject_fault(&self, fault: journal_store::Fault) {
+    /// [`store::Fault`]).
+    pub fn inject_fault(&self, fault: store::Fault) {
         self.log.inject_fault(fault);
     }
 
@@ -500,12 +500,12 @@ impl Intake {
 }
 
 /// The reference an `evidence_lost` record carries for a sequence gap: there is no stored
-/// evidence, so the store is `producer-sequence` and the hash is SHA-256 of the gap's canonical
+/// evidence, so the store is `producer_sequence` and the hash is SHA-256 of the gap's canonical
 /// (RFC 8785) JSON.
 fn gap_ref(gap: &Gap) -> Result<Ref, IntakeError> {
     let bytes = serde_json_canonicalizer::to_vec(gap).map_err(RecordError::from)?;
     Ok(Ref {
-        store: Ident::new("producer-sequence")?,
+        store: Ident::new("producer_sequence")?,
         from_ns: None,
         to_ns: None,
         hash: Hex32(Hash(sha256(&bytes))),

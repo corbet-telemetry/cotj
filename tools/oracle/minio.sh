@@ -5,7 +5,7 @@
 # tests start it on localhost only, with made-up credentials and a data directory inside the
 # build's temporary directory; nothing links to it and nothing vendors it.
 #
-#   COT_MINIO_BIN=$(tools/minio-oracle.sh) cargo test --locked --workspace
+#   COT_MINIO_BIN=$(tools/oracle/minio.sh) cargo test --locked --workspace
 #
 # CI must run this and set COT_MINIO_BIN: the MinIO cases are never skipped there.
 set -eu
@@ -16,6 +16,6 @@ bin=$out/bin/minio
 have=$("$bin" --version 2>&1 | head -n 3)
 case "$have" in
   *"$want"*) ;;
-  *) echo "minio-oracle: expected MinIO $want, got: $have" >&2; exit 1 ;;
+  *) echo "oracle/minio.sh: expected MinIO $want, got: $have" >&2; exit 1 ;;
 esac
 echo "$bin"

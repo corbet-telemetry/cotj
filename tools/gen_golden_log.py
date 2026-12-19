@@ -1,4 +1,4 @@
-# Independent generator of the golden log of crates/journal-store/tests/golden-log.
+# Independent generator of the golden log of crates/store/tests/golden_log.
 # It follows the C2SP texts (tlog-tiles, tlog-checkpoint, signed-note) and RFC 6962 directly and shares no
 # code with the Rust crate. Run: python3 -I tools/gen_golden_log.py <out dir> <vkey file>
 import base64, hashlib, os, sys

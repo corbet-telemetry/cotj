@@ -7,11 +7,11 @@
 use journal::note::{Ed25519Signer, Verifier, origin};
 use journal::tile::{self, TILE_WIDTH};
 use journal::{Record, leaf_hash};
-use journal_store::{FsLog, StoreError};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use store::{FsLog, StoreError};
 
 const GOLDEN_SIZES: [u64; 5] = [1, 100, 256, 257, 600];
 
@@ -74,7 +74,7 @@ fn write_golden_log(dir: &Path) {
 }
 
 fn golden_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden-log")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden_log")
 }
 
 #[test]

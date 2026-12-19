@@ -1,0 +1,16 @@
+[package]
+name = "cotj"
+description = "cotj journal: the command `cotj` with one subcommand per job (`verify` today)"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+verify = { path = "../verify" }
+
+[[bin]]
+name = "cotj"
+path = "src/main.rs"

@@ -1,21 +1,19 @@
 //! The writer's intake: scripted producers (retries, lost acknowledgements, duplicates with the
 //! same and with different content, gaps filled late and never filled) talk to it over a real
 //! Unix socket or directly, the writer restarts between batches, and in the end the log must hold
-//! every acknowledged record exactly once, record every gap, and pass `journal-verify`.
+//! every acknowledged record exactly once, record every gap, and pass `cotj verify`.
 
 #![allow(clippy::unwrap_used)]
 
+use intake::server::Server;
+use intake::wire::REQUEST;
+use intake::{Config, Intake, Moment, Outcome};
 use journal::note::{Checkpoint, Ed25519Signer, Verifier, origin};
 use journal::record::{
     Alert, AlertEvent, Body, Hex32, Ident, JsInt, Nanos, Producer, Record, Schema, Text, Verdict,
     VerdictWord,
 };
 use journal::{Hash, MAX_RECORD_BYTES};
-use journal_intake::server::Server;
-use journal_intake::wire::REQUEST;
-use journal_intake::{Config, Intake, Moment, Outcome};
-use journal_store::FsLog;
-use journal_verify::{Config as VerifyConfig, DirSource, Reason, Report, verify};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -25,6 +23,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use store::FsLog;
+use verify::{Config as VerifyConfig, DirSource, Reason, Report, verify};
 
 const WRITER_SERVICE: &str = "corbet.cot.writer@test";
 /// The retry window of these tests (a test value only; production sets its own).
@@ -63,7 +63,7 @@ fn signer() -> Ed25519Signer {
     Ed25519Signer::from_seed(origin("test"), seed).unwrap()
 }
 
-/// Sign the durable head and run journal-verify over the directory.
+/// Sign the durable head and run cotj verify over the directory.
 fn verified(intake: &Intake, dir: &Path) -> Report {
     intake.log().sign_head(&signer()).unwrap();
     fs::write(dir.join("vkey"), signer().vkey()).unwrap();
@@ -834,7 +834,7 @@ fn only_the_writer_may_record_a_gap() {
         1,
         Body::EvidenceLost(journal::record::EvidenceLost {
             lost: journal::record::Ref {
-                store: Ident::new("producer-sequence").unwrap(),
+                store: Ident::new("producer_sequence").unwrap(),
                 from_ns: None,
                 to_ns: None,
                 hash: Hex32(Hash([3; 32])),
@@ -864,7 +864,7 @@ fn only_the_writer_may_record_a_gap() {
         "{:?}",
         a.outcomes
     );
-    // n's numbers are still missing, and journal-verify says so
+    // n's numbers are still missing, and cotj verify says so
     assert_eq!(entries(&intake).len(), 1);
     assert_eq!(verified(&intake, &dir).reasons(), [Reason::ProducerSeqGap]);
 }

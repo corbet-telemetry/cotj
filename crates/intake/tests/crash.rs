@@ -1,25 +1,25 @@
 //! Crash and power loss (cut 2.2, slice J6). The writer is stopped at every named step of an
-//! append and of signing (`journal_store::Fault`: during the temporary file, with the temporary
+//! append and of signing (`store::Fault`: during the temporary file, with the temporary
 //! file complete, right after the rename), the process is dropped as a crash would, and the log is
-//! opened again. After every restart `journal-verify` runs on the quiescent log and must be
+//! opened again. After every restart `cotj verify` runs on the quiescent log and must be
 //! consistent, no acknowledged append may be lost, and finishing the work must give exactly the
 //! files a log that never crashed has.
 
 #![allow(clippy::unwrap_used)]
 
+use intake::{Config, Intake, IntakeError, Moment, Outcome};
 use journal::Hash;
 use journal::note::{Ed25519Signer, Verifier, origin};
 use journal::record::{
     Body, Hex32, Ident, JsInt, Nanos, Producer, Record, Schema, Text, Verdict, VerdictWord,
 };
-use journal_intake::{Config, Intake, IntakeError, Moment, Outcome};
-use journal_store::{Fault, FsLog, Point, StoreError, Target};
-use journal_verify::{Config as VerifyConfig, DirSource, Reason, Report, verify};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use store::{Fault, FsLog, Point, StoreError, Target};
+use verify::{Config as VerifyConfig, DirSource, Reason, Report, verify};
 
 const POINTS: [Point; 3] = [Point::MidTmp, Point::TmpSynced, Point::Renamed];
 
@@ -36,7 +36,7 @@ fn signer() -> Ed25519Signer {
     Ed25519Signer::from_seed(origin("test"), seed).unwrap()
 }
 
-/// Run journal-verify on the log in `dir`. The writer is not running: the log is quiescent.
+/// Run cotj verify on the log in `dir`. The writer is not running: the log is quiescent.
 fn verified(dir: &Path, check_records: bool) -> Report {
     verify(
         &DirSource(dir.to_path_buf()),

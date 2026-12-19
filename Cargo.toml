@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/journal", "crates/journal-store", "crates/journal-verify", "crates/journal-intake", "crates/journal-upload"]
+members = ["crates/journal", "crates/store", "crates/verify", "crates/intake", "crates/upload", "crates/cotj"]
 
 [workspace.package]
 edition = "2024"
