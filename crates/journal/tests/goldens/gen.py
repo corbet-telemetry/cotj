@@ -15,6 +15,9 @@ recs["verdict"] = {**common("verdict","r",7), "service":"infra.node@production/h
   "refs":[{"store":"journal_evidence","from_ns":"1766102300000000000","to_ns":"1766102400000000000","hash":H("a")}]}
 recs["verdict_first"] = {**common("verdict","r",1), "service":"infra.node@production/host:fra-0", "from":None,"to":"unknown",
   "reason":"first observation","generation":H("e")}
+# the outside judge's own sequence space: (v, service); it judges the box and the judge itself
+recs["verdict_v"] = {**common("verdict","v",1), "service":"infra.node@production/host:srv", "from":"healthy","to":"unknown",
+  "reason":"no heartbeat from the box","generation":H("e")}
 recs["rules_in_force"] = {**common("rules_in_force","p",3), "generation":H("f"),"applied_to":"e2-micro","applied_at_ns":"1766102400100000000",
   "drift":[{"target":"srv","applied_generation":H("9")}]}
 recs["alert_raised"] = {**common("alert","n",1), "alert_id":"a-100","event":{"type":"raised"}}

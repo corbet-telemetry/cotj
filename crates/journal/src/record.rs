@@ -241,6 +241,9 @@ pub enum Producer {
     Decide,
     /// The journal's own records.
     Writer,
+    /// The outside judge: the liveness of the judge and of the box (root cut 10 row 6). It writes
+    /// `verdict` records beside the rules engine.
+    V,
 }
 
 /// A reference to evidence kept elsewhere: store, time range, hash; never the evidence itself.
@@ -549,7 +552,8 @@ impl Body {
     /// The producers the cut's "From" column allows for this kind.
     pub fn allowed_producers(&self) -> &'static [Producer] {
         match self {
-            Body::Verdict(_) | Body::EpisodeSealed(_) => &[Producer::R],
+            Body::Verdict(_) => &[Producer::R, Producer::V],
+            Body::EpisodeSealed(_) => &[Producer::R],
             Body::RulesInForce(_) => &[Producer::P],
             Body::Alert(_) => &[Producer::N],
             Body::Level(_) => &[Producer::Q, Producer::L],

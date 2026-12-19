@@ -1,0 +1,1 @@
+{"at_ns":"1766102400000000000","from":"healthy","generation":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","kind":"verdict","producer":"v","producer_seq":1,"reason":"no heartbeat from the box","recorded_at_ns":"1766102400500000000","refs":[],"schema":"corbet.cot.journal.record/1.0","service":"infra.node@production/host:srv","to":"unknown"}

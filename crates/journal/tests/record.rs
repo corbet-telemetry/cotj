@@ -12,6 +12,7 @@ use journal::{Hash, MAX_RECORD_BYTES, Tree, leaf_hash, verify_inclusion};
 const KINDS: &[&str] = &[
     "verdict",
     "verdict_first",
+    "verdict_v",
     "rules_in_force",
     "alert_raised",
     "alert_acknowledged",
@@ -104,8 +105,9 @@ fn constructed_record_matches_golden() {
 fn kinds_and_producers() {
     use Producer::*;
     let allowed: &[(&str, &[Producer])] = &[
-        ("verdict", &[R]),
-        ("verdict_first", &[R]),
+        ("verdict", &[R, V]),
+        ("verdict_first", &[R, V]),
+        ("verdict_v", &[R, V]),
         ("rules_in_force", &[P]),
         ("alert_raised", &[N]),
         ("level", &[Q, L]),
@@ -116,7 +118,7 @@ fn kinds_and_producers() {
         ("conflict", &[Writer]),
         ("episode_sealed", &[R]),
     ];
-    let all = [R, Q, L, N, P, Decide, Writer];
+    let all = [R, Q, L, N, P, Decide, Writer, V];
     for (name, ok) in allowed {
         let mut rec = Record::parse(&golden(name)).unwrap();
         for p in all {
@@ -141,6 +143,7 @@ fn producer_names_on_the_wire() {
         (Producer::P, "p"),
         (Producer::Decide, "decide"),
         (Producer::Writer, "writer"),
+        (Producer::V, "v"),
     ];
     for (p, n) in names {
         assert_eq!(serde_json::to_string(&p).unwrap(), format!("\"{n}\""));
