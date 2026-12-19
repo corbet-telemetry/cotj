@@ -1,0 +1,16 @@
+[package]
+name = "journal-store"
+description = "cotj journal: the log on a filesystem (tiles, entry bundles, the durable head, checkpoints)"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+journal = { path = "../journal" }
+thiserror = "2"
+
+[dev-dependencies]
+sha2 = "0.11"

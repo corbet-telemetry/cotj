@@ -1,10 +1,13 @@
-//! The cotj journal core: records in RFC 8785 canonical JSON and the RFC 6962 Merkle tree with
-//! inclusion and consistency proofs.
+//! The cotj journal core: records in RFC 8785 canonical JSON, the RFC 6962 Merkle tree with
+//! inclusion and consistency proofs, C2SP tlog-tiles names and contents, and C2SP checkpoints as
+//! signed notes.
 //!
-//! No tiles, files or network here (those are later slices): this crate is pure data and hashing.
+//! No files or network here: this crate is pure data, hashing and signing.
 
 pub mod merkle;
+pub mod note;
 pub mod record;
+pub mod tile;
 
 pub use merkle::{
     Hash, ProofError, Tree, empty_root, leaf_hash, node_hash, verify_consistency, verify_inclusion,

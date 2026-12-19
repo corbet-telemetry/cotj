@@ -1,0 +1,463 @@
+//! The filesystem log: byte-exact goldens (made by `tools/gen_golden_log.py`, which shares no code
+//! with this crate, and accepted by transparency-dev's reader through `tools/oracle`), the order
+//! and durability rules of cut 2.2, and signing from the durable head.
+
+#![allow(clippy::unwrap_used)]
+
+use journal::note::{Ed25519Signer, Verifier, origin};
+use journal::tile::{self, TILE_WIDTH};
+use journal::{Record, leaf_hash};
+use journal_store::{FsLog, StoreError};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const GOLDEN_SIZES: [u64; 5] = [1, 100, 256, 257, 600];
+
+fn origin_t() -> String {
+    origin("test")
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// The fixture key: derived from a fixed phrase, generated here, never a real key.
+fn fixture_signer() -> Ed25519Signer {
+    let seed: [u8; 32] = Sha256::digest(b"cotj j2 fixture key, not a secret").into();
+    Ed25519Signer::from_seed(origin_t(), seed).unwrap()
+}
+
+fn entry(i: u64) -> Vec<u8> {
+    let mut e = format!("entry-{i:04}-").into_bytes();
+    e.resize(e.len() + (i % 7) as usize, b'x');
+    e
+}
+
+fn batch(from: u64, to: u64) -> Vec<Vec<u8>> {
+    (from..to).map(entry).collect()
+}
+
+/// Every file below `dir` except the writer's lock, as relative path to bytes.
+fn files(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    fn walk(root: &Path, at: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+        for e in fs::read_dir(at).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                walk(root, &p, out);
+            } else {
+                let rel = p.strip_prefix(root).unwrap().to_str().unwrap().to_string();
+                if rel != "lock" {
+                    out.insert(rel, fs::read(&p).unwrap());
+                }
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(dir, dir, &mut out);
+    out
+}
+
+fn write_golden_log(dir: &Path) {
+    let signer = fixture_signer();
+    let mut log = FsLog::open(dir, &origin_t()).unwrap();
+    let mut done = 0;
+    for size in GOLDEN_SIZES {
+        log.append(&batch(done, size)).unwrap();
+        log.sign_head(&signer).unwrap();
+        done = size;
+    }
+}
+
+fn golden_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden-log")
+}
+
+#[test]
+fn the_log_is_byte_identical_to_the_independent_golden() {
+    let dir = scratch("golden");
+    write_golden_log(&dir);
+    let ours = files(&dir);
+    let golden = files(&golden_dir());
+    assert_eq!(
+        ours.keys().collect::<Vec<_>>(),
+        golden.keys().collect::<Vec<_>>()
+    );
+    for (path, bytes) in &golden {
+        assert_eq!(&ours[path], bytes, "{path}");
+    }
+    // and the committed vkey is the fixture key's
+    let vkey = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden.vkey"))
+        .unwrap();
+    assert_eq!(vkey.trim(), fixture_signer().vkey());
+}
+
+#[test]
+fn a_log_built_in_other_batches_is_the_same_log() {
+    // Batch boundaries change which partial tiles exist, never the final tiles or the head.
+    let one = scratch("one-batch");
+    let mut a = FsLog::open(&one, &origin_t()).unwrap();
+    a.append(&batch(0, 600)).unwrap();
+    let many = scratch("many-batches");
+    let mut b = FsLog::open(&many, &origin_t()).unwrap();
+    for (from, to) in [
+        (0, 1),
+        (1, 255),
+        (255, 256),
+        (256, 300),
+        (300, 513),
+        (513, 600),
+    ] {
+        b.append(&batch(from, to)).unwrap();
+    }
+    assert_eq!(a.head(), b.head());
+    let (fa, fb) = (files(&one), files(&many));
+    for id in tile::all_for_size(600) {
+        let path = id.path();
+        assert_eq!(fa[&path], fb[&path], "{path}");
+    }
+    assert_eq!(fa["head"], fb["head"]);
+}
+
+#[test]
+fn reopening_continues_the_same_log() {
+    let dir = scratch("reopen");
+    {
+        let mut log = FsLog::open(&dir, &origin_t()).unwrap();
+        log.append(&batch(0, 300)).unwrap();
+    }
+    let mut log = FsLog::open(&dir, &origin_t()).unwrap();
+    assert_eq!(log.head().unwrap().size, 300);
+    assert_eq!(log.tree().size(), 300);
+    log.append(&batch(300, 600)).unwrap();
+    let straight = scratch("reopen-straight");
+    let mut s = FsLog::open(&straight, &origin_t()).unwrap();
+    s.append(&batch(0, 600)).unwrap();
+    assert_eq!(log.head(), s.head());
+    for id in tile::all_for_size(600) {
+        assert_eq!(
+            fs::read(dir.join(id.path())).unwrap(),
+            fs::read(straight.join(id.path())).unwrap()
+        );
+    }
+}
+
+#[test]
+fn proofs_from_the_stored_tree_verify_against_the_head() {
+    let dir = scratch("proofs");
+    let mut log = FsLog::open(&dir, &origin_t()).unwrap();
+    log.append(&batch(0, 90)).unwrap();
+    let old = log.head().unwrap().clone();
+    log.append(&batch(90, 400)).unwrap();
+    let head = log.head().unwrap().clone();
+    let proof = log.tree().consistency(old.size, head.size).unwrap();
+    journal::verify_consistency(old.size, head.size, &old.root, &head.root, &proof).unwrap();
+    for i in [0, 89, 90, 255, 256, 399] {
+        let p = log.tree().inclusion(i, head.size).unwrap();
+        journal::verify_inclusion(&leaf_hash(&entry(i)), i, head.size, &p, &head.root).unwrap();
+    }
+}
+
+#[test]
+fn the_head_is_the_unsigned_checkpoint_text() {
+    let dir = scratch("head");
+    let mut log = FsLog::open(&dir, &origin_t()).unwrap();
+    let head = log.append(&batch(0, 3)).unwrap();
+    let text = fs::read_to_string(dir.join("head")).unwrap();
+    let cp = journal::note::Checkpoint::parse(&text).unwrap();
+    assert_eq!(
+        (cp.origin.as_str(), cp.size, cp.root),
+        (origin_t().as_str(), 3, head.root)
+    );
+    assert!(!text.contains('\u{2014}'), "the head carries no signature");
+    // nothing is signed until asked
+    assert!(!dir.join("checkpoint").exists());
+    assert!(!dir.join("checkpoints").exists());
+}
+
+#[test]
+fn bundles_decode_back_to_the_entries_and_records() {
+    let dir = scratch("records");
+    let mut log = FsLog::open(&dir, &origin_t()).unwrap();
+    let records: Vec<Vec<u8>> = ["verdict", "verdict_first", "level", "episode_sealed"]
+        .iter()
+        .map(|k| {
+            fs::read(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join(format!("../journal/tests/goldens/{k}.json")),
+            )
+            .unwrap()
+        })
+        .collect();
+    for r in &records {
+        Record::parse(r).unwrap();
+    }
+    log.append(&records).unwrap();
+    let bundle = fs::read(dir.join("tile/entries/000.p/4")).unwrap();
+    let back = tile::decode_bundle(&bundle).unwrap();
+    assert_eq!(back.len(), 4);
+    for (got, want) in back.iter().zip(&records) {
+        assert_eq!(got, &want.as_slice());
+        assert_eq!(
+            Record::parse(got).unwrap().canonical_bytes().unwrap(),
+            *want
+        );
+    }
+    let tile0 = fs::read(dir.join("tile/0/000.p/4")).unwrap();
+    for (i, r) in records.iter().enumerate() {
+        assert_eq!(&tile0[i * 32..i * 32 + 32], &leaf_hash(r).0);
+    }
+}
+
+// ---- order, durability and failure (cut 2.2) ----
+
+#[test]
+fn one_writer_at_a_time() {
+    let dir = scratch("lock");
+    let log = FsLog::open(&dir, &origin_t()).unwrap();
+    assert!(matches!(
+        FsLog::open(&dir, &origin_t()),
+        Err(StoreError::Locked(_))
+    ));
+    drop(log);
+    assert!(FsLog::open(&dir, &origin_t()).is_ok());
+}
+
+#[test]
+fn the_head_is_replaced_only_if_unchanged() {
+    let dir = scratch("cas");
+    let mut log = FsLog::open(&dir, &origin_t()).unwrap();
+    log.append(&batch(0, 5)).unwrap();
+    // someone else replaced the head file behind this writer's back
+    let other = scratch("cas-other");
+    let mut o = FsLog::open(&other, &origin_t()).unwrap();
+    o.append(&batch(100, 108)).unwrap();
+    fs::copy(other.join("head"), dir.join("head")).unwrap();
+    assert!(matches!(
+        log.append(&batch(5, 6)),
+        Err(StoreError::HeadChanged)
+    ));
+    // the failed append left the in-memory tree where it was
+    assert_eq!(log.tree().size(), 5);
+}
+
+#[test]
+fn the_head_comes_after_the_tiles_it_covers() {
+    // A failure while writing leaves no head ahead of its tiles: make the last stage (the head)
+    // impossible by putting a directory where the head file goes, and check what is on disk.
+    let dir = scratch("order");
+    let mut log = FsLog::open(&dir, &origin_t()).unwrap();
+    log.append(&batch(0, 10)).unwrap();
+    let before = fs::read(dir.join("head")).unwrap();
+    fs::remove_file(dir.join("head")).unwrap();
+    fs::create_dir(dir.join("head")).unwrap();
+    let err = log.append(&batch(10, 20)).unwrap_err();
+    assert!(
+        matches!(err, StoreError::Io { .. } | StoreError::BadHead(_)),
+        "{err}"
+    );
+    // the bundles and tiles of the failed batch were written before the head stage was reached
+    assert!(dir.join("tile/entries/000.p/20").exists());
+    assert!(dir.join("tile/0/000.p/20").exists());
+    // the writer's memory is as before, so after the head is back the same batch can be retried
+    assert_eq!(log.tree().size(), 10);
+    fs::remove_dir(dir.join("head")).unwrap();
+    fs::write(dir.join("head"), &before).unwrap();
+    log.append(&batch(10, 20)).unwrap();
+    assert_eq!(log.head().unwrap().size, 20);
+}
+
+#[test]
+fn files_beyond_the_head_never_change_what_reopening_reads() {
+    // A crash after tiles but before the head leaves orphan files; the head still rules.
+    let dir = scratch("orphans");
+    {
+        let mut log = FsLog::open(&dir, &origin_t()).unwrap();
+        log.append(&batch(0, 10)).unwrap();
+    }
+    fs::create_dir_all(dir.join("tile/0")).unwrap();
+    fs::write(dir.join("tile/0/000.p/10.orphan"), b"junk").ok();
+    fs::write(dir.join("tile/0/000.p/15"), vec![0u8; 15 * 32]).unwrap();
+    let mut log = FsLog::open(&dir, &origin_t()).unwrap();
+    assert_eq!(log.head().unwrap().size, 10);
+    // appending the same 5 entries overwrites the orphan with the real tile
+    log.append(&batch(10, 15)).unwrap();
+    assert_ne!(
+        fs::read(dir.join("tile/0/000.p/15")).unwrap(),
+        vec![0u8; 15 * 32]
+    );
+}
+
+#[test]
+fn an_entry_too_long_for_a_bundle_changes_nothing() {
+    let dir = scratch("toolong");
+    let mut log = FsLog::open(&dir, &origin_t()).unwrap();
+    log.append(&batch(0, 3)).unwrap();
+    let before = files(&dir);
+    let err = log.append(&[entry(3), vec![0u8; 65536]]).unwrap_err();
+    assert!(matches!(err, StoreError::Bundle(_)), "{err}");
+    assert_eq!(files(&dir), before);
+    assert_eq!(log.tree().size(), 3);
+    // the longest entry that fits works
+    log.append(&[vec![1u8; 65535]]).unwrap();
+    assert_eq!(log.head().unwrap().size, 4);
+}
+
+#[test]
+fn an_empty_batch_is_not_a_new_head() {
+    let dir = scratch("empty-batch");
+    let mut log = FsLog::open(&dir, &origin_t()).unwrap();
+    assert!(matches!(log.append(&[]), Err(StoreError::NoHead)));
+    let h = log.append(&batch(0, 2)).unwrap();
+    let before = files(&dir);
+    assert_eq!(log.append(&[]).unwrap(), h);
+    assert_eq!(files(&dir), before);
+}
+
+#[test]
+fn open_refuses_tiles_that_do_not_match_the_head() {
+    let dir = scratch("corrupt");
+    {
+        let mut log = FsLog::open(&dir, &origin_t()).unwrap();
+        log.append(&batch(0, 300)).unwrap();
+    }
+    // a changed hash in a level 0 tile
+    let tile0 = dir.join("tile/0/000");
+    let mut bytes = fs::read(&tile0).unwrap();
+    bytes[5] ^= 1;
+    fs::write(&tile0, &bytes).unwrap();
+    assert!(matches!(
+        FsLog::open(&dir, &origin_t()),
+        Err(StoreError::Inconsistent(_))
+    ));
+    bytes[5] ^= 1;
+    fs::write(&tile0, &bytes).unwrap();
+    // a changed entry in the tail bundle no longer matches its leaf hash
+    let b = dir.join("tile/entries/001.p/44");
+    let mut eb = fs::read(&b).unwrap();
+    let last = eb.len() - 1;
+    eb[last] ^= 1;
+    fs::write(&b, &eb).unwrap();
+    assert!(matches!(
+        FsLog::open(&dir, &origin_t()),
+        Err(StoreError::Inconsistent(_))
+    ));
+    eb[last] ^= 1;
+    fs::write(&b, &eb).unwrap();
+    // a missing tile
+    fs::remove_file(&tile0).unwrap();
+    assert!(matches!(
+        FsLog::open(&dir, &origin_t()),
+        Err(StoreError::Io { .. })
+    ));
+    fs::write(&tile0, &bytes).unwrap();
+    assert!(FsLog::open(&dir, &origin_t()).is_ok());
+    // the head of another log
+    assert!(matches!(
+        FsLog::open(&dir, &origin("other")),
+        Err(StoreError::BadHead(_))
+    ));
+    fs::write(dir.join("head"), b"garbage").unwrap();
+    assert!(matches!(
+        FsLog::open(&dir, &origin_t()),
+        Err(StoreError::BadHead(_))
+    ));
+}
+
+// ---- signing ----
+
+#[test]
+fn signed_checkpoints_cover_what_was_appended_while_unsigned() {
+    // The key may be unavailable for several batches (sealed OpenBao): appends go on, the next
+    // checkpoint covers them all, and the sizes in between simply have no checkpoint.
+    let dir = scratch("sign-later");
+    let signer = fixture_signer();
+    let verifier = Verifier::from_vkey(&signer.vkey()).unwrap();
+    let mut log = FsLog::open(&dir, &origin_t()).unwrap();
+    log.append(&batch(0, 10)).unwrap();
+    log.sign_head(&signer).unwrap();
+    log.append(&batch(10, 20)).unwrap();
+    log.append(&batch(20, 35)).unwrap();
+    assert_eq!(
+        verifier
+            .open(&fs::read(dir.join("checkpoint")).unwrap())
+            .unwrap()
+            .size,
+        10
+    );
+    let note = log.sign_head(&signer).unwrap();
+    let cp = verifier.open(note.as_bytes()).unwrap();
+    assert_eq!((cp.size, cp.root), (35, log.head().unwrap().root));
+    let mut sizes: Vec<_> = fs::read_dir(dir.join("checkpoints"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    sizes.sort();
+    assert_eq!(sizes, ["10", "35"]);
+    assert_eq!(
+        fs::read(dir.join("checkpoint")).unwrap(),
+        fs::read(dir.join("checkpoints/35")).unwrap()
+    );
+    // after a restart the head on disk, never an older signed checkpoint, is what gets signed
+    drop(log);
+    let log = FsLog::open(&dir, &origin_t()).unwrap();
+    assert_eq!(
+        verifier
+            .open(log.sign_head(&signer).unwrap().as_bytes())
+            .unwrap()
+            .size,
+        35
+    );
+}
+
+#[test]
+fn a_checkpoint_of_one_size_is_written_once() {
+    let dir = scratch("sign-once");
+    let signer = fixture_signer();
+    let mut log = FsLog::open(&dir, &origin_t()).unwrap();
+    assert!(matches!(log.sign_head(&signer), Err(StoreError::NoHead)));
+    log.append(&batch(0, 4)).unwrap();
+    let first = log.sign_head(&signer).unwrap();
+    // signing again is idempotent (Ed25519 is deterministic)
+    assert_eq!(log.sign_head(&signer).unwrap(), first);
+    // a different key for the same size does not replace the existing note
+    let other = Ed25519Signer::from_seed(origin_t(), [3; 32]).unwrap();
+    assert!(matches!(
+        log.sign_head(&other),
+        Err(StoreError::CheckpointExists(4))
+    ));
+    assert_eq!(
+        fs::read(dir.join("checkpoints/4")).unwrap(),
+        first.as_bytes()
+    );
+    assert_eq!(fs::read(dir.join("checkpoint")).unwrap(), first.as_bytes());
+}
+
+#[test]
+fn per_size_checkpoints_are_consistent_with_each_other() {
+    let dir = scratch("chain");
+    let signer = fixture_signer();
+    let verifier = Verifier::from_vkey(&signer.vkey()).unwrap();
+    write_golden_log(&dir);
+    let cps: Vec<_> = GOLDEN_SIZES
+        .iter()
+        .map(|s| {
+            verifier
+                .open(&fs::read(dir.join(format!("checkpoints/{s}"))).unwrap())
+                .unwrap()
+        })
+        .collect();
+    let log = FsLog::open(&dir, &origin_t()).unwrap();
+    for (i, a) in cps.iter().enumerate() {
+        assert_eq!(a.size, GOLDEN_SIZES[i]);
+        for b in &cps[i + 1..] {
+            let p = log.tree().consistency(a.size, b.size).unwrap();
+            journal::verify_consistency(a.size, b.size, &a.root, &b.root, &p).unwrap();
+        }
+    }
+    assert_eq!(TILE_WIDTH, 256);
+}

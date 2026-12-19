@@ -168,6 +168,28 @@ impl Tree {
         Ok(self.levels[0][index as usize])
     }
 
+    /// The hash of the complete subtree of `2^height` leaves at position `index` (leaves
+    /// `index * 2^height ..`), if the tree holds it. Height 0 is a leaf hash. Tiles are built from
+    /// these nodes.
+    pub fn node(&self, height: u32, index: u64) -> Option<Hash> {
+        self.levels
+            .get(height as usize)?
+            .get(usize::try_from(index).ok()?)
+            .copied()
+    }
+
+    /// Drop every leaf from `size` on, so the tree is exactly what it was at that size. A `size`
+    /// above the current one changes nothing.
+    pub fn truncate(&mut self, size: u64) {
+        for (height, level) in self.levels.iter_mut().enumerate() {
+            let keep = size.checked_shr(height as u32).unwrap_or(0);
+            level.truncate(usize::try_from(keep).unwrap_or(usize::MAX));
+        }
+        while self.levels.last().is_some_and(Vec::is_empty) {
+            self.levels.pop();
+        }
+    }
+
     /// The root of the whole tree.
     pub fn root(&self) -> Hash {
         self.mth(0, self.size())
