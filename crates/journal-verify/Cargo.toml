@@ -1,0 +1,21 @@
+[package]
+name = "journal-verify"
+description = "cotj journal: checks tiles, the chain of checkpoints and producer sequences of a log"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+journal = { path = "../journal" }
+serde_json = "1"
+
+[dev-dependencies]
+journal-store = { path = "../journal-store" }
+sha2 = "0.11"
+
+[[bin]]
+name = "journal-verify"
+path = "src/main.rs"
