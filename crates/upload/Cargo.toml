@@ -14,3 +14,6 @@ roxmltree = "0.21"
 sha2 = "0.11"
 thiserror = "2"
 ureq = "3"
+
+[dev-dependencies]
+store = { path = "../store" }

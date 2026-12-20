@@ -26,6 +26,7 @@
 //! writer could not make the batch durable the response is `{"request":...,"error":"..."}` and
 //! nothing in the batch is acknowledged.
 
+use crate::limits::Limits;
 use crate::{Answer, Intake, Moment, Outcome};
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -77,12 +78,26 @@ pub fn error_line(message: &str) -> String {
 
 /// Serve one request line: parse it, append the batch, and give the response line.
 pub fn handle_line(intake: &mut Intake, line: &[u8], now: Moment) -> String {
+    handle_line_with(intake, line, now, &Limits::default())
+}
+
+/// Serve one request line under `limits`. An over-long batch is refused with the stable word
+/// `E-JOURNAL-BATCH`: nothing is appended and the caller keeps the connection open for the next
+/// request (see [`crate::limits::MAX_BATCH_RECORDS`]).
+pub fn handle_line_with(intake: &mut Intake, line: &[u8], now: Moment, limits: &Limits) -> String {
     let request: Request = match serde_json::from_slice(line) {
         Ok(r) => r,
         Err(e) => return error_line(&format!("not an append request: {e}")),
     };
     if request.request != REQUEST {
         return error_line(&format!("unknown request {:?}", request.request));
+    }
+    if request.records.len() > limits.max_batch_records {
+        return error_line(&format!(
+            "E-JOURNAL-BATCH: {} records, the limit is {}",
+            request.records.len(),
+            limits.max_batch_records
+        ));
     }
     let records: Vec<&[u8]> = request.records.iter().map(|r| r.get().as_bytes()).collect();
     match intake.append(&records, now) {

@@ -5,6 +5,7 @@
 //! Open 3). This client never sets or removes a lock and never deletes anything: it has no
 //! delete operation.
 
+use crate::limits::Limits;
 use crate::sigv4::{self, Request};
 use crate::store::{ObjectStore, StoreError};
 
@@ -43,10 +44,27 @@ pub struct Response {
 const MAX_BODY: u64 = 64 * 1024 * 1024;
 
 impl S3Store {
-    /// A store for `cfg`.
+    /// A store for `cfg`, with the default bounds ([`Limits::default`]): a connect bound and
+    /// a stall bound, and no total timeout (a total would cap the size of a large object; the
+    /// stall bound resets with every byte — see [`crate::limits`]).
     pub fn new(cfg: S3Config) -> S3Store {
+        Self::with_limits(cfg, Limits::default())
+    }
+
+    /// A store for `cfg` with explicit `limits` (tests use short bounds).
+    pub fn with_limits(cfg: S3Config, limits: Limits) -> S3Store {
+        // ureq 3.6: `timeout_connect` caps connection establishment (resolving a proxy host,
+        // trying the resolved addresses, TLS handshake) as one budget.
+        // `timeout_per_read`/`timeout_per_write` cap each transport read/write and restart
+        // for the next: applied at the TCP transport they set SO_RCVTIMEO/SO_SNDTIMEO on
+        // the socket (`set_read_timeout`/`set_write_timeout` in ureq's `TcpTransport`), so
+        // the deadline resets with every byte moved — a stall bound, not a size cap. No
+        // global/per-call/per-phase total is set.
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
+            .timeout_connect(Some(limits.connect_timeout))
+            .timeout_per_read(Some(limits.stall_timeout))
+            .timeout_per_write(Some(limits.stall_timeout))
             .build()
             .into();
         S3Store { cfg, agent }

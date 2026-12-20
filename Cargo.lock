@@ -623,6 +623,7 @@ dependencies = [
  "journal",
  "roxmltree",
  "sha2",
+ "store",
  "thiserror",
  "ureq",
 ]

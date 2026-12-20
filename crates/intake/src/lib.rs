@@ -31,6 +31,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 use store::{FsLog, StoreError};
 
+pub mod limits;
 pub mod server;
 pub mod wire;
 

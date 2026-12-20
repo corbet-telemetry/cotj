@@ -5,6 +5,7 @@
 
 #![allow(clippy::unwrap_used)]
 
+use intake::limits::{Limits, MAX_BATCH_RECORDS, MAX_REQUEST_LINE_BYTES};
 use intake::server::Server;
 use intake::wire::REQUEST;
 use intake::{Config, Intake, Moment, Outcome};
@@ -18,7 +19,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -876,4 +877,220 @@ fn only_the_writer_may_record_a_gap() {
     // n's numbers are still missing, and cotj verify says so
     assert_eq!(entries(&intake).len(), 1);
     assert_eq!(verified(&intake, &dir).reasons(), [Reason::ProducerSeqGap]);
+}
+
+// ---- the intake bounds (J8): line, stall, batch and connection limits ----
+
+fn bound_limits() -> Limits {
+    // Small, fast bounds: the line bound and the stall are what these tests exercise; the
+    // batch and connection bounds have their own tests with the real constants where the
+    // constant itself is the point.
+    Limits {
+        max_batch_records: MAX_BATCH_RECORDS,
+        max_request_line_bytes: 4096,
+        stall_timeout: Duration::from_millis(200),
+        max_connections: 14,
+    }
+}
+
+fn start_bounded(dir: &Path, limits: Limits) -> Server {
+    Server::start_with(
+        &sock(dir),
+        open(dir, at(0)),
+        Duration::from_secs(3600),
+        limits,
+    )
+    .unwrap()
+}
+
+#[test]
+fn an_overlong_line_closes_the_connection_and_is_counted() {
+    let dir = sock_scratch("bound-overlong");
+    let limits = bound_limits();
+    let server = start_bounded(&dir, limits);
+    let mut stream = UnixStream::connect(sock(&dir)).unwrap();
+    // Far more than the bound, and no newline: the writer must refuse while reading, not
+    // buffer it all. (Memory staying bounded is the mechanism; the counter is the assertion.)
+    let junk = vec![b'x'; limits.max_request_line_bytes + 8192];
+    stream.write_all(&junk).unwrap();
+    stream.flush().unwrap();
+    // The connection is closed: a read sees EOF (or a reset once the unread tail is dropped).
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut byte = [0u8; 1];
+    let closed = loop {
+        match stream.read(&mut byte) {
+            Ok(0) => break true,
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => break true,
+            Err(_) => break false,
+        }
+    };
+    assert!(closed, "over-long line did not close the connection");
+    drop(stream);
+    // Counted, exactly once.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while server.overlong_lines() == 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(server.overlong_lines(), 1);
+    let intake = server.stop();
+    assert_eq!(entries(&intake).len(), 0);
+}
+
+#[test]
+fn a_line_exactly_at_the_bound_is_served() {
+    let dir = sock_scratch("bound-exact");
+    // The real bound, exercised end to end: a request whose line is exactly
+    // MAX_REQUEST_LINE_BYTES long (padding goes in a record that then refuses as a bad
+    // record, which is still "served": an answer line comes back on an open connection).
+    let server = start_bounded(&dir, Limits::default());
+    let mut client = Client::connect(&sock(&dir));
+    let prefix = format!(r#"{{"request":"{REQUEST}","records":[{{"pad":""#);
+    let suffix = "\"}]}";
+    let pad = MAX_REQUEST_LINE_BYTES - prefix.len() - suffix.len();
+    let line = format!("{prefix}{}{suffix}", "x".repeat(pad));
+    assert_eq!(line.len(), MAX_REQUEST_LINE_BYTES);
+    let answer = client.line(&line);
+    // Served (parse-level refusal of the padded record, not a connection close).
+    assert!(answer["results"][0]["status"] == "refused", "{answer}");
+    assert_eq!(server.overlong_lines(), 0);
+    drop(client);
+    server.stop();
+}
+
+#[test]
+fn a_stalled_partial_line_is_closed_and_counted() {
+    let dir = sock_scratch("bound-stall");
+    let limits = bound_limits();
+    let server = start_bounded(&dir, limits);
+    let mut stream = UnixStream::connect(sock(&dir)).unwrap();
+    stream.write_all(b"{\"request\":").unwrap(); // a started line, no newline
+    stream.flush().unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut byte = [0u8; 1];
+    let closed = loop {
+        match stream.read(&mut byte) {
+            Ok(0) => break true,
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => break true,
+            Err(_) => break false,
+        }
+    };
+    assert!(closed, "stalled partial line did not close the connection");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while server.stalled_lines() == 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(server.stalled_lines(), 1);
+    drop(stream);
+    server.stop();
+}
+
+#[test]
+fn an_idle_connection_between_requests_is_held() {
+    // No idle timer: a connection that sent nothing for longer than the stall bound stays
+    // open and can still send (the stall bound applies only to a started line).
+    let dir = sock_scratch("bound-idle");
+    let limits = bound_limits();
+    let server = start_bounded(&dir, limits);
+    let mut client = Client::connect(&sock(&dir));
+    std::thread::sleep(limits.stall_timeout * 2);
+    let answer = client.append(&[svc(1)]);
+    assert_eq!(answer["results"][0]["status"], "appended");
+    drop(client);
+    server.stop();
+}
+
+#[test]
+fn an_overlong_batch_is_refused_and_the_connection_stays_open() {
+    let dir = sock_scratch("bound-batch");
+    let server = start_bounded(&dir, Limits::default());
+    let mut client = Client::connect(&sock(&dir));
+    let records: Vec<Vec<u8>> = (1..=MAX_BATCH_RECORDS as u64 + 1).map(svc).collect();
+    let answer = client.append(&records);
+    assert!(
+        answer["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("E-JOURNAL-BATCH")),
+        "{answer}"
+    );
+    assert!(answer.get("results").is_none());
+    // Nothing was appended, and the next valid request on the same connection is served.
+    let answer = client.append(&[svc(1)]);
+    assert_eq!(answer["results"][0]["status"], "appended");
+    assert_eq!(answer["tree_size"], 1);
+    drop(client);
+    let intake = server.stop();
+    assert_eq!(entries(&intake).len(), 1);
+}
+
+#[test]
+fn connections_over_the_bound_are_refused_and_counted() {
+    let dir = sock_scratch("bound-connections");
+    let limits = Limits {
+        max_connections: 3,
+        ..bound_limits()
+    };
+    let server = start_bounded(&dir, limits);
+    let mut held: Vec<UnixStream> = Vec::new();
+    for _ in 0..3 {
+        held.push(UnixStream::connect(sock(&dir)).unwrap());
+    }
+    // Give the accept loop a moment to take the three.
+    std::thread::sleep(Duration::from_millis(100));
+    // The next connection is accepted and closed immediately (no thread spawned).
+    let mut extra = UnixStream::connect(sock(&dir)).unwrap();
+    extra
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut byte = [0u8; 1];
+    let closed = loop {
+        match extra.read(&mut byte) {
+            Ok(0) => break true,
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => break true,
+            Err(_) => break false,
+        }
+    };
+    assert!(closed, "connection over the bound was not refused");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while server.refused_connections() == 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(server.refused_connections(), 1);
+    drop(extra);
+    drop(held);
+    server.stop();
+}
+
+#[test]
+fn finished_workers_are_reaped_and_the_handle_list_stays_bounded() {
+    // Many short connections: each is joined and dropped as the next arrives, so the
+    // accept loop's handle structure never grows past the connection bound.
+    let dir = sock_scratch("bound-reap");
+    let limits = Limits {
+        max_connections: 3,
+        ..bound_limits()
+    };
+    let server = start_bounded(&dir, limits);
+    for seq in 1..=30u64 {
+        let mut client = Client::connect(&sock(&dir));
+        let answer = client.append(&[svc(seq)]);
+        assert_eq!(answer["results"][0]["status"], "appended", "seq {seq}");
+        drop(client);
+    }
+    // And the server is still serving normally afterwards.
+    let mut client = Client::connect(&sock(&dir));
+    assert_eq!(
+        client.append(&[svc(31)])["results"][0]["status"],
+        "appended"
+    );
+    drop(client);
+    assert_eq!(server.refused_connections(), 0);
+    let intake = server.stop();
+    assert_eq!(entries(&intake).len(), 31);
 }

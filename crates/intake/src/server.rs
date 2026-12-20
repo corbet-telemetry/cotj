@@ -4,13 +4,22 @@
 //! single: connections are served by their own threads but the intake sits behind one lock, so
 //! batches are appended one at a time. A second thread records gaps whose window has ended.
 //!
+//! The bounds (see [`crate::limits`]) are part of this module's contract: a request line is
+//! bounded *while* it is read (a line longer than the bound is refused and its connection
+//! closed, never buffered whole), a started line that stops making progress closes its
+//! connection, and the number of connections is bounded (one thread each). Between requests
+//! an idle connection is held without a timer: producers send when they have records. There is
+//! no rate limit: a slow producer waits on the intake lock. Every refusal is counted on the
+//! [`Server`], readable beside [`Server::tick_failures`].
+//!
 //! The socket file is made with mode 0660: owned by the writer's user, usable by the group the
 //! producers share. The writer's lock on the log (held by the [`Intake`]'s log) is what keeps two
 //! writers apart, so a stale socket file left by a crash is simply replaced.
 
-use crate::wire::handle_line;
+use crate::limits::Limits;
+use crate::wire::handle_line_with;
 use crate::{Intake, Moment};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -38,6 +47,35 @@ fn lock(m: &Mutex<Intake>) -> MutexGuard<'_, Intake> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Counters for refusals that close or never open a connection, readable by the owner of the
+/// [`Server`] beside [`Server::tick_failures`]. No logging crate: the counters are the record.
+struct Refusals {
+    /// Request lines longer than the bound, refused while being read.
+    overlong: Arc<AtomicU64>,
+    /// Started lines that stopped making progress and were closed.
+    stalled: Arc<AtomicU64>,
+    /// Connections refused because the connection bound was reached.
+    connections: Arc<AtomicU64>,
+}
+
+impl Refusals {
+    fn new() -> Refusals {
+        Refusals {
+            overlong: Arc::new(AtomicU64::new(0)),
+            stalled: Arc::new(AtomicU64::new(0)),
+            connections: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn clone_counters(&self) -> Refusals {
+        Refusals {
+            overlong: self.overlong.clone(),
+            stalled: self.stalled.clone(),
+            connections: self.connections.clone(),
+        }
+    }
+}
+
 /// A running intake.
 pub struct Server {
     path: PathBuf,
@@ -46,12 +84,24 @@ pub struct Server {
     accept: JoinHandle<()>,
     ticker: JoinHandle<()>,
     tick_failures: Arc<AtomicU64>,
+    refusals: Refusals,
 }
 
 impl Server {
-    /// Bind `path` and serve `intake` on it. `tick` is how often the writer looks for gaps whose
-    /// window has ended.
+    /// Bind `path` and serve `intake` on it with the default [`Limits`]. `tick` is how often
+    /// the writer looks for gaps whose window has ended.
     pub fn start(path: &Path, intake: Intake, tick: Duration) -> io::Result<Server> {
+        Self::start_with(path, intake, tick, Limits::default())
+    }
+
+    /// Like [`Server::start`], with explicit `limits` (tests pass a short stall bound and a
+    /// small line so they are fast; production uses the constants).
+    pub fn start_with(
+        path: &Path,
+        intake: Intake,
+        tick: Duration,
+        limits: Limits,
+    ) -> io::Result<Server> {
         // Replace a stale socket, but never delete anything else that sits at a mistyped path.
         match std::fs::symlink_metadata(path) {
             Ok(m) if m.file_type().is_socket() => std::fs::remove_file(path)?,
@@ -69,10 +119,12 @@ impl Server {
         let clock = Clock(Instant::now());
         let stop = Arc::new(AtomicBool::new(false));
         let intake = Arc::new(Mutex::new(intake));
+        let refusals = Refusals::new();
 
         let accept = {
-            let (stop, intake) = (stop.clone(), intake.clone());
-            thread::spawn(move || accept_loop(listener, stop, intake, clock))
+            let (stop, intake, refusals) =
+                (stop.clone(), intake.clone(), refusals.clone_counters());
+            thread::spawn(move || accept_loop(listener, stop, intake, clock, limits, refusals))
         };
         let tick_failures = Arc::new(AtomicU64::new(0));
         let ticker = {
@@ -98,12 +150,28 @@ impl Server {
             accept,
             ticker,
             tick_failures,
+            refusals,
         })
     }
 
     /// How many ticks failed so far (gaps then stay pending until a tick succeeds).
     pub fn tick_failures(&self) -> u64 {
         self.tick_failures.load(Ordering::SeqCst)
+    }
+
+    /// Request lines refused for exceeding the line bound (their connection was closed).
+    pub fn overlong_lines(&self) -> u64 {
+        self.refusals.overlong.load(Ordering::SeqCst)
+    }
+
+    /// Started lines closed for making no progress within the stall bound.
+    pub fn stalled_lines(&self) -> u64 {
+        self.refusals.stalled.load(Ordering::SeqCst)
+    }
+
+    /// Connections refused because the connection bound was reached.
+    pub fn refused_connections(&self) -> u64 {
+        self.refusals.connections.load(Ordering::SeqCst)
     }
 
     /// Stop serving, close every connection, remove the socket and give the intake back (its log
@@ -128,19 +196,53 @@ fn accept_loop(
     stop: Arc<AtomicBool>,
     intake: Arc<Mutex<Intake>>,
     clock: Clock,
+    limits: Limits,
+    refusals: Refusals,
 ) {
+    // Live workers, bounded by `limits.max_connections`. On every accept the finished ones
+    // are joined and dropped first, so this structure never holds more than the bound and no
+    // worker thread is ever detached. Each entry keeps a clone of the stream so `stop` can
+    // shut the worker down.
     let mut connections: Vec<(UnixStream, JoinHandle<()>)> = Vec::new();
     for stream in listener.incoming() {
         if stop.load(Ordering::SeqCst) {
             break;
         }
+        // Reap finished workers (joining them) before deciding whether there is room.
+        let mut i = 0;
+        while i < connections.len() {
+            if connections[i].1.is_finished() {
+                let (_, worker) = connections.swap_remove(i);
+                let _ = worker.join();
+            } else {
+                i += 1;
+            }
+        }
         let Ok(stream) = stream else { continue };
+        if connections.len() >= limits.max_connections {
+            refusals.connections.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
+            continue;
+        }
         let Ok(handle) = stream.try_clone() else {
             continue;
         };
+        // The worker gets its own clone to shut down on exit; the accept loop keeps `handle`.
+        let Ok(worker_handle) = stream.try_clone() else {
+            continue;
+        };
         let intake = intake.clone();
-        let worker = thread::spawn(move || serve(stream, &intake, clock));
-        connections.retain(|(_, w)| !w.is_finished());
+        let worker_refusals = refusals.clone_counters();
+        let worker = thread::spawn(move || {
+            serve(
+                stream,
+                worker_handle,
+                &intake,
+                clock,
+                limits,
+                &worker_refusals,
+            )
+        });
         connections.push((handle, worker));
     }
     for (stream, worker) in connections {
@@ -149,19 +251,45 @@ fn accept_loop(
     }
 }
 
-/// Serve one connection until the peer closes it.
-fn serve(stream: UnixStream, intake: &Mutex<Intake>, clock: Clock) {
-    let Ok(writer) = stream.try_clone() else {
+/// Serve one connection until the peer closes it, a line exceeds the bound, or a started line
+/// stalls. The line is bounded *while* reading: at most `limits.max_request_line_bytes` bytes
+/// of a line are ever held. Between requests there is no deadline (see [`crate::limits`]).
+/// `handle` is the accept loop's clone of the same socket: the worker owns the read side, the
+/// write side is a clone, and `handle` is shut down when the worker finishes so the peer sees
+/// the close at once (a socket with a live clone elsewhere stays open).
+fn serve(
+    mut reader: UnixStream,
+    handle: UnixStream,
+    intake: &Mutex<Intake>,
+    clock: Clock,
+    limits: Limits,
+    refusals: &Refusals,
+) {
+    let Ok(mut writer) = reader.try_clone() else {
+        let _ = handle.shutdown(std::net::Shutdown::Both);
         return;
     };
-    let mut writer = writer;
-    let mut reader = BufReader::new(stream);
-    let mut line = Vec::new();
+    let mut line: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
     loop {
         line.clear();
-        match reader.read_until(b'\n', &mut line) {
-            Ok(0) | Err(_) => return,
-            Ok(_) => {}
+        match read_line_bounded(
+            &mut reader,
+            &mut line,
+            &mut chunk,
+            limits.max_request_line_bytes,
+            limits.stall_timeout,
+        ) {
+            LineOutcome::Line => {}
+            LineOutcome::EofOrError => break,
+            LineOutcome::Overlong => {
+                refusals.overlong.fetch_add(1, Ordering::SeqCst);
+                break;
+            }
+            LineOutcome::Stalled => {
+                refusals.stalled.fetch_add(1, Ordering::SeqCst);
+                break;
+            }
         }
         let text = line.trim_ascii();
         if text.is_empty() {
@@ -169,10 +297,73 @@ fn serve(stream: UnixStream, intake: &Mutex<Intake>, clock: Clock) {
         }
         let response = {
             let mut guard = lock(intake);
-            handle_line(&mut guard, text, clock.now())
+            handle_line_with(&mut guard, text, clock.now(), &limits)
         };
         if writeln!(writer, "{response}").is_err() {
-            return;
+            break;
+        }
+    }
+    // Closing our clones from this side makes the peer's next read see EOF at once; the
+    // accept loop's own clone is dropped when it reaps this worker.
+    let _ = handle.shutdown(std::net::Shutdown::Both);
+}
+
+enum LineOutcome {
+    /// A complete line (without its newline) is in the buffer.
+    Line,
+    /// The peer closed, or a read failed for another reason.
+    EofOrError,
+    /// The line exceeded the bound before its newline arrived.
+    Overlong,
+    /// A started line made no progress within the stall bound.
+    Stalled,
+}
+
+/// Read one newline-terminated line into `line` (newline excluded), never holding more than
+/// `max` bytes of it. The read deadline is set only once the line has started (some bytes
+/// read, no newline yet): before that the connection may idle between requests indefinitely.
+/// A line longer than `max` is `Overlong` without buffering the rest; a started line whose
+/// next read times out is `Stalled`.
+fn read_line_bounded(
+    reader: &mut UnixStream,
+    line: &mut Vec<u8>,
+    chunk: &mut [u8; 8192],
+    max: usize,
+    stall: Duration,
+) -> LineOutcome {
+    let mut started = false;
+    loop {
+        let _ = reader.set_read_timeout(if started { Some(stall) } else { None });
+        match reader.read(chunk) {
+            Ok(0) => return LineOutcome::EofOrError,
+            Ok(n) => {
+                let data = &chunk[..n];
+                if let Some(pos) = data.iter().position(|&b| b == b'\n') {
+                    // Bytes after the newline belong to the next line; they are not held
+                    // across calls (a producer writes one line per request and waits for
+                    // the answer, so in practice there are none).
+                    let take = &data[..pos];
+                    if line.len() + take.len() > max {
+                        return LineOutcome::Overlong;
+                    }
+                    line.extend_from_slice(take);
+                    return LineOutcome::Line;
+                }
+                if line.len() + data.len() > max {
+                    return LineOutcome::Overlong;
+                }
+                line.extend_from_slice(data);
+                started = true;
+            }
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                if started {
+                    return LineOutcome::Stalled;
+                }
+                return LineOutcome::EofOrError;
+            }
+            Err(_) => return LineOutcome::EofOrError,
         }
     }
 }

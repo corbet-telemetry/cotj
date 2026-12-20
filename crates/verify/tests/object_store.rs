@@ -22,7 +22,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use store::FsLog;
 use upload::{
-    FailAfter, MemStore, ObjectStore, S3Config, S3Store, StoreError, UploadError, Uploader,
+    FailAfter, MemStore, ObjectStore, RetryPolicy, S3Config, S3Store, StoreError, UploadError,
+    Uploader,
 };
 use verify::{Config, ObjectSource, Reason, verify};
 
@@ -119,11 +120,18 @@ impl Local {
     }
 
     fn uploader<'a, S: ObjectStore>(&self, store: &'a S) -> Uploader<'a, S> {
+        // One attempt: the `FailAfter` cases below count writes up to a kill, so a retry
+        // would blur exactly where the kill landed. (Retry itself is tested in
+        // `upload/tests/retry.rs`.)
         Uploader {
             store,
             dir: self.dir.clone(),
             verifier: verifier(),
             origin: log_origin(),
+            retry: RetryPolicy {
+                max_attempts: 1,
+                ..RetryPolicy::default()
+            },
         }
     }
 

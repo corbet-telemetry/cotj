@@ -19,6 +19,14 @@
 //! per-size file is ahead of `checkpoint`. The next call starts from the remote's `checkpoint`
 //! again and writes the same keys once more; a second write of a key is a new version holding the
 //! same bytes, never a lost one.
+//!
+//! Every store call is retried here, in the caller and not in the store: up to
+//! [`crate::limits::MAX_ATTEMPTS`] attempts with deterministic exponential backoff (1 s, 2 s,
+//! 4 s; see [`crate::limits`]). Retrying is safe because every key is written once and a repeated
+//! PUT of the same bytes is idempotent (a new version holding the same bytes). A hung call can
+//! therefore block an upload for at most `MAX_ATTEMPTS` x (connect + stall) + the backoffs;
+//! after the last attempt the error goes to the caller and the NEXT upload cycle retries from
+//! the remote's checkpoint.
 
 use crate::store::{ObjectStore, StoreError};
 use journal::merkle::{Hash, node_hash};
@@ -27,6 +35,7 @@ use journal::tile;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// Why an upload stopped.
 #[derive(Debug, thiserror::Error)]
@@ -77,7 +86,8 @@ pub struct Uploaded {
     pub puts: usize,
 }
 
-/// Uploads the signed log in `dir` to `store`.
+/// Uploads the signed log in `dir` to `store`. Every store call goes through
+/// [`Uploader::call`] (bounded retry with backoff; see the module doc).
 pub struct Uploader<'a, S: ObjectStore> {
     /// The store.
     pub store: &'a S,
@@ -87,9 +97,66 @@ pub struct Uploader<'a, S: ObjectStore> {
     pub verifier: Verifier,
     /// The log's origin line.
     pub origin: String,
+    /// How attempts are counted and waited between: production uses the defaults
+    /// ([`crate::limits::MAX_ATTEMPTS`] attempts, 1 s doubling to an 8 s cap); tests inject a
+    /// fast policy. Existing constructions that do not name it get the defaults.
+    pub retry: RetryPolicy,
+}
+
+/// How [`Uploader`] retries a failed store call: at most `max_attempts` attempts, waiting
+/// `backoff_after(attempt)` after each failure but the last. The [`Default`] is
+/// [`crate::limits::MAX_ATTEMPTS`] attempts with the [`crate::limits`] backoff (1 s, 2 s,
+/// 4 s — deterministic, no random).
+#[derive(Clone, Copy, Debug)]
+pub struct RetryPolicy {
+    /// The most attempts of one store call.
+    pub max_attempts: u32,
+    /// `(failed_attempt, next_delay) -> delay`, applied after attempt `failed_attempt`
+    /// (1-based) failed and another attempt follows.
+    pub backoff: fn(u32) -> Duration,
+    /// How to wait: production sleeps; tests record the delays instead of sleeping.
+    pub sleep: fn(Duration),
+}
+
+impl Default for RetryPolicy {
+    fn default() -> RetryPolicy {
+        RetryPolicy {
+            max_attempts: crate::limits::MAX_ATTEMPTS,
+            backoff: crate::limits::backoff_after,
+            sleep: std::thread::sleep,
+        }
+    }
 }
 
 impl<S: ObjectStore> Uploader<'_, S> {
+    /// Run one store call under the retry policy: up to `retry.max_attempts` attempts,
+    /// waiting `retry.backoff(attempt)` between them (never after the last). The last error
+    /// is returned to the caller; the next upload cycle retries again. Only store failures
+    /// are retried — a `Killed` fault injected by a test double is a store failure like any
+    /// other to this loop, which is why the upload tests that kill a call mid-way count
+    /// attempts, not cycles (see `crates/verify/tests/object_store.rs`).
+    fn call<T>(&self, f: impl Fn() -> Result<T, StoreError>) -> Result<T, StoreError> {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            match f() {
+                Ok(v) => return Ok(v),
+                Err(e) if attempt >= self.retry.max_attempts.max(1) => return Err(e),
+                Err(_) => (self.retry.sleep)((self.retry.backoff)(attempt)),
+            }
+        }
+    }
+
+    fn get(&self, key: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        let store = self.store;
+        self.call(|| store.get(key))
+    }
+
+    fn put(&self, key: &str, bytes: &[u8]) -> Result<(), StoreError> {
+        let store = self.store;
+        self.call(|| store.put(key, bytes))
+    }
+
     fn local(&self, rel: &str) -> Result<Vec<u8>, UploadError> {
         let path = self.dir.join(rel);
         fs::read(&path).map_err(|source| UploadError::Local { path, source })
@@ -190,7 +257,7 @@ impl<S: ObjectStore> Uploader<'_, S> {
                 "checkpoint and {per_size} differ"
             )));
         }
-        let (old, remote_root) = match self.store.get("checkpoint")? {
+        let (old, remote_root) = match self.get("checkpoint")? {
             Some(bytes) => {
                 let cp = self.open(&bytes).map_err(UploadError::RemoteCheckpoint)?;
                 (cp.size, Some(cp.root))
@@ -226,11 +293,11 @@ impl<S: ObjectStore> Uploader<'_, S> {
         let mut puts = 0;
         for id in tile::growth(old, local.size) {
             let path = id.path();
-            self.store.put(&path, &self.local(&path)?)?;
+            self.put(&path, &self.local(&path)?)?;
             puts += 1;
         }
-        self.store.put(&per_size, &note)?;
-        self.store.put("checkpoint", &note)?;
+        self.put(&per_size, &note)?;
+        self.put("checkpoint", &note)?;
         Ok(Uploaded {
             old,
             new: local.size,
