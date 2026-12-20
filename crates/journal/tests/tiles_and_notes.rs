@@ -402,22 +402,28 @@ fn signed_checkpoint_roundtrip() {
     let v = Verifier::from_vkey(&s.vkey()).unwrap();
     for size in [0, 1, 2, 255, 256, 257] {
         let c = cp(size);
-        let note = sign_checkpoint(&c, &s);
+        let note = sign_checkpoint(&c, &s).unwrap();
         assert!(note.starts_with(&c.text()));
         assert!(note.contains("\n\n\u{2014} cotj-journal.invalid/t "));
         assert!(note.ends_with('\n'));
         assert_eq!(v.open(note.as_bytes()).unwrap(), c);
     }
     // Ed25519 is deterministic: the same checkpoint signs to the same bytes
-    assert_eq!(sign_checkpoint(&cp(5), &s), sign_checkpoint(&cp(5), &s));
-    assert_ne!(sign_checkpoint(&cp(5), &s), sign_checkpoint(&cp(6), &s));
+    assert_eq!(
+        sign_checkpoint(&cp(5), &s).unwrap(),
+        sign_checkpoint(&cp(5), &s).unwrap()
+    );
+    assert_ne!(
+        sign_checkpoint(&cp(5), &s).unwrap(),
+        sign_checkpoint(&cp(6), &s).unwrap()
+    );
 }
 
 #[test]
 fn signature_rules_of_signed_notes() {
     let s = signer();
     let v = Verifier::from_vkey(&s.vkey()).unwrap();
-    let note = sign_checkpoint(&cp(3), &s);
+    let note = sign_checkpoint(&cp(3), &s).unwrap();
     let (text, sig_lines) = note.split_at(note.find("\n\n").unwrap() + 1);
 
     // a changed size or root: signature fails
@@ -442,7 +448,7 @@ fn signature_rules_of_signed_notes() {
     assert!(v.open(format!("{text}\n").as_bytes()).is_err());
     // same name, different key id: unknown, so ignored (and then nothing verifies)
     let other_key = Ed25519Signer::from_seed(origin("t"), [9; 32]).unwrap();
-    let forged = sign_checkpoint(&cp(3), &other_key);
+    let forged = sign_checkpoint(&cp(3), &other_key).unwrap();
     assert_eq!(v.open(forged.as_bytes()), Err(NoteError::NoValidSignature));
     // a known key's bad signature rejects the note even beside a good one
     let good_sig = sig_lines.trim_start_matches('\n').to_string();

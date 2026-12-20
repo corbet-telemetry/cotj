@@ -120,6 +120,32 @@ pub trait NoteSigner {
     fn public_key(&self) -> [u8; 32];
     /// Sign the note text.
     fn sign(&self, text: &[u8]) -> [u8; 64];
+    /// Sign the note text, refusing when the key is unavailable (a sealed vault, a program
+    /// that exits non-zero, a timeout). The default keeps the infallible [`NoteSigner::sign`]
+    /// for signers that cannot refuse. A fallible signer overrides this and leaves `sign`
+    /// unreachable from the publishing path: [`sign_checkpoint`] uses this method, so a
+    /// refusal publishes nothing.
+    fn try_sign(&self, text: &[u8]) -> Result<[u8; 64], SignRefused> {
+        Ok(self.sign(text))
+    }
+}
+
+/// The key was asked and refused (or could not be asked): no signature exists, and the
+/// caller must publish no checkpoint. Carries no secret: only what kind of refusal it was.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SignRefused {
+    /// The signer program ran and exited non-zero (a sealed vault answers this way).
+    #[error("signer refused (exit {0})")]
+    Exit(i32),
+    /// The signer program did not finish inside its bound and was killed.
+    #[error("signer timed out")]
+    Timeout,
+    /// The signer program could not be started, or its answer could not be read.
+    #[error("signer could not be run: {0}")]
+    Spawn(String),
+    /// The signer program answered with something that is not a 64-byte signature.
+    #[error("signer answer is not a 64-byte signature")]
+    BadAnswer,
 }
 
 /// An in-process Ed25519 signer, for fixture keys.
@@ -171,12 +197,18 @@ impl NoteSigner for Ed25519Signer {
     }
 }
 
-/// Sign a checkpoint: the note text, an empty line and one signature line.
-pub fn sign_checkpoint(cp: &Checkpoint, signer: &dyn NoteSigner) -> String {
+/// Sign a checkpoint: the note text, an empty line and one signature line. A signer that
+/// refuses ([`NoteSigner::try_sign`]) publishes nothing: no note is returned.
+pub fn sign_checkpoint(cp: &Checkpoint, signer: &dyn NoteSigner) -> Result<String, SignRefused> {
     let text = cp.text();
+    let sig = signer.try_sign(text.as_bytes())?;
     let mut blob = key_id(signer.name(), &signer.public_key()).to_vec();
-    blob.extend_from_slice(&signer.sign(text.as_bytes()));
-    format!("{text}\n\u{2014} {} {}\n", signer.name(), B64.encode(blob))
+    blob.extend_from_slice(&sig);
+    Ok(format!(
+        "{text}\n\u{2014} {} {}\n",
+        signer.name(),
+        B64.encode(blob)
+    ))
 }
 
 /// A verifier key: one trusted log key.
@@ -220,6 +252,16 @@ impl Verifier {
             id,
             key,
         })
+    }
+
+    /// The key name (the log's origin).
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The 32-byte Ed25519 public key.
+    pub fn public_key(&self) -> [u8; 32] {
+        self.key.to_bytes()
     }
 
     /// Verify a signed note and return the checkpoint it carries.

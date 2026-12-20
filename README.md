@@ -71,3 +71,62 @@ Limits (J8; the constants are in `crates/intake/src/limits.rs` and `crates/uploa
 
 The writer's memory is bounded by (connections x (line bound + one 8 KiB read chunk)) + the hash index: 14 x (16,777,271 + 8,192) bytes ≈ 224 MiB of line buffers at the extremes, plus one 32-byte hash per record already in the log (see the note above). An accepted batch's records are borrowed from the line buffer (no second copy), the batch bound is enforced *while parsing* (an over-long batch materialises at most `MAX_BATCH_RECORDS` elements: measured VmHWM growth for an 8.4-million-entry line was 16,456 KiB in the test process, dominated by the test's own copy of the line, against ~165 MiB for materialising every element), and the intake lock is taken only to append an accepted batch. A hung upload call blocks growth upload for at most `MAX_ATTEMPTS` x (`CONNECT_TIMEOUT` + `STALL_TIMEOUT`) + backoffs = 4 x 35 s + 7 s ≈ 147 s (each attempt alone: connect and resolve bounds plus a stall that resets with every byte; no total timeout). `S3Store` carries the connect and stall bounds as ureq's `timeout_resolve` (local target-hostname resolution, a separate phase from `timeout_connect`) and `timeout_connect`, both at `CONNECT_TIMEOUT`, and `timeout_per_read`/`timeout_per_write` (SO_RCVTIMEO/SO_SNDTIMEO on the TCP stream underneath); the retry lives in `Uploader`, not the store, and only `Transport` errors and HTTP 5xx/408/429 are retried (other statuses go to the caller at once).
 
+
+## Verify in constant memory
+
+`cotj verify` takes 463 MiB at 1M records (brief D1 §5). This section is a note and a
+spike only — verify is not rewritten here. What follows reads `crates/verify/src/lib.rs`
+as it stands.
+
+Per-record state today:
+
+- `Run::bundles` (`crates/verify/src/lib.rs:680`) collects **every entry of the log**
+  into one `Vec<Vec<u8>>` (`entries`). At 1M records that is the whole log in memory.
+- `Run::rebuild` builds a `journal::Tree` (`:648`) holding **every complete-subtree
+  hash at every level** (`levels[k][j]`, `crates/journal/src/merkle.rs`): ~2 hashes per
+  leaf across all levels.
+- `Run::sequences` (`:879`) keeps `seen: BTreeMap<Space, BTreeMap<u64, usize>>` — one
+  entry **per record** (producer_seq → leaf index) — plus the findings/gaps/conflicts
+  vectors in `Report`, which grow with the number of distinct problems (bounded by the
+  log in the worst case, in practice by the number of gaps/repeats).
+
+What could be streamed in one pass, in tile order, with O(log n) tree state:
+
+- The Merkle root and every tile check need only a bounded stack of subtree hashes: as
+  leaves stream in order (level-0 tile by tile), complete subtrees are folded as they
+  finish, exactly as `Tree::append_leaf_hash` folds them — but retaining only the
+  frontier (one hash per set bit of the current size, O(log n) hashes), not every
+  level's full vector. With the Signed-checkpoint sizes known up front (there are few),
+  each size's root can be captured when the stream's count reaches it, which also
+  covers `root_at` / older-checkpoint prefix checks without retaining the tree.
+- `entry_hashes` streams naturally with the same fold: hash each entry as its bundle is
+  read and compare with the leaf hash being folded.
+- `other_tiles` / stray-tile checks need, per tile, only that tile's bytes compared
+  against the hash computed from the frontier at the moment the tile's last leaf has
+  streamed by — one tile (≤256 hashes, 8 KiB) at a time, plus the entry-bundle slice
+  for that tile's range. (Bundles for older partial widths are prefixes of the same
+  entries; they can be re-encoded from the streamed slice for that window only.)
+
+What is NOT possible in one pass without extra state (the cost):
+
+- **Sequence-gap and duplicate detection** (`sequences`): records arrive in leaf order,
+  not producer order, and a late record may fill a gap. One pass with bounded state can
+  keep, per (producer, service) space, only: the maximum seq seen, a count, the set of
+  declared gap ranges (small), and — for duplicates — nothing exact. Exact duplicate
+  detection ("sequence X seen at entries i and j") and "every number in 1..=max present
+  or gap-declared" both need the full set of seen numbers per space in the worst case:
+  a gap can only be certified missing once the maximum is known, which is the end of
+  the stream. Keeping that set is O(records) — the current `seen` map. A constant-memory
+  variant must give something up: e.g. two passes (pass 1: per-space maximum + declared
+  gaps; pass 2: re-stream and check presence below the known maximum — still needs a
+  seen-set, or a Bloom-filter-style structure with false positives), or accept
+  probabilistic duplicate detection. Per-producer maxima alone (the brief's example)
+  cost O(spaces) and catch *trailing* gaps but not interior holes.
+- `Report` itself (findings, recorded gaps, conflicts, pending tiles) is O(problems);
+  streaming the *checks* does not bound the *report* unless findings are also streamed
+  to the caller. The CLI already prints line-by-line; a streaming verify would emit
+  findings as it goes.
+
+So: tree/tile/entry-hash verification is streamable to O(log n) + O(tile); sequence
+verification is the part that costs O(records) — or a second pass / an approximate
+structure — and that is where the 463 MiB actually lives at 1M records.

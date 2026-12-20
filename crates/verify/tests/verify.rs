@@ -270,6 +270,7 @@ fn note(signer: &Ed25519Signer, origin: &str, size: u64, root: Hash) -> String {
         },
         signer,
     )
+    .unwrap()
 }
 
 /// The report on a tile fixture (opaque entries, so records are not checked).

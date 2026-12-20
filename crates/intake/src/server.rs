@@ -115,15 +115,16 @@ impl Server {
         Self::start_with(path, intake, tick, Limits::default())
     }
 
-    /// Like [`Server::start`], with explicit `limits` (tests pass a short stall bound and a
-    /// small line so they are fast; production uses the constants).
-    pub fn start_with(
+    /// Like [`Server::start`], but the intake is already shared: the caller keeps a clone
+    /// of the same lock (see [`Server::intake_handle`]) so a second thread can sign and
+    /// upload from the durable head while batches are appended. `stop` still returns the
+    /// intake only when no other clone survives; callers that hold one must drop it first.
+    pub fn start_shared(
         path: &Path,
-        intake: Intake,
+        intake: Arc<Mutex<Intake>>,
         tick: Duration,
         limits: Limits,
     ) -> io::Result<Server> {
-        // Replace a stale socket, but never delete anything else that sits at a mistyped path.
         match std::fs::symlink_metadata(path) {
             Ok(m) if m.file_type().is_socket() => std::fs::remove_file(path)?,
             Ok(_) => {
@@ -139,13 +140,11 @@ impl Server {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))?;
         let clock = Clock(Instant::now());
         let stop = Arc::new(AtomicBool::new(false));
-        let intake = Arc::new(Mutex::new(intake));
         let refusals = Refusals::new();
         let workers = Workers {
             live: Arc::new(AtomicUsize::new(0)),
             handles: Arc::new(AtomicUsize::new(0)),
         };
-
         let accept = {
             let (stop, intake, refusals, workers) = (
                 stop.clone(),
@@ -166,8 +165,6 @@ impl Server {
                     if stop.load(Ordering::SeqCst) {
                         break;
                     }
-                    // A failed tick leaves the gaps pending; the next tick tries again, and the
-                    // count is there for whoever watches the writer.
                     if lock(&intake).tick(clock.now()).is_err() {
                         failures.fetch_add(1, Ordering::SeqCst);
                     }
@@ -184,6 +181,25 @@ impl Server {
             refusals,
             workers,
         })
+    }
+
+    /// Like [`Server::start`], with explicit `limits` (tests pass a short stall bound and a
+    /// small line so they are fast; production uses the constants).
+    pub fn start_with(
+        path: &Path,
+        intake: Intake,
+        tick: Duration,
+        limits: Limits,
+    ) -> io::Result<Server> {
+        Self::start_shared(path, Arc::new(Mutex::new(intake)), tick, limits)
+    }
+
+    /// The intake behind its lock, shared with the owner (the sign/upload loop of
+    /// `cotj serve`): signing reads the durable head from disk, so the loop never needs
+    /// the intake itself, but the lock is the one place a tick and a checkpoint agree on
+    /// the log. Returns a clone; the `Server` keeps the original.
+    pub fn intake_handle(&self) -> Arc<Mutex<Intake>> {
+        self.intake.clone()
     }
 
     /// How many ticks failed so far (gaps then stay pending until a tick succeeds).

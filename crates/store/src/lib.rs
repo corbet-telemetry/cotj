@@ -14,7 +14,7 @@
 //! acknowledged only when `append` returns, that is after the head is durable. Signing is separate
 //! ([`FsLog::sign_head`]) and works from the durable head.
 
-use journal::note::{Checkpoint, NoteError, NoteSigner, sign_checkpoint};
+use journal::note::{Checkpoint, NoteError, NoteSigner, SignRefused, sign_checkpoint};
 use journal::tile::{self, BundleError, Kind, TILE_WIDTH, TileId};
 use journal::{Hash, ProofError, Tree, leaf_hash};
 use std::cell::Cell;
@@ -64,6 +64,10 @@ pub enum StoreError {
     /// There is no head yet, so there is nothing to sign.
     #[error("the log is empty: there is no head to sign")]
     NoHead,
+    /// The signer refused (a sealed vault, a failing or hung signer program): no checkpoint
+    /// was published. The intake is unaffected; the next signing cycle retries.
+    #[error("signer refused: {0}")]
+    SignRefused(#[from] SignRefused),
     /// A fault armed with [`FsLog::inject_fault`] stopped the writer here (tests only).
     #[error("injected fault: {0:?}")]
     Injected(Fault),
@@ -244,6 +248,37 @@ impl FsLog {
     /// The durable head this writer last read or wrote.
     pub fn head(&self) -> Option<&Head> {
         self.head.as_ref()
+    }
+
+    /// The path of the log directory.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The origin this log was opened under.
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    /// The size of the newest signed checkpoint on disk (0 if there is none), read from
+    /// `checkpoints/`. The serve loop compares it with the durable head to know whether a
+    /// new checkpoint is due; it never trusts memory for this.
+    pub fn signed_size(&self) -> u64 {
+        let dir = self.dir.join("checkpoints");
+        let Ok(rd) = fs::read_dir(&dir) else {
+            return 0;
+        };
+        let mut newest = 0;
+        for entry in rd.flatten() {
+            if let Some(size) = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse::<u64>().ok())
+            {
+                newest = newest.max(size);
+            }
+        }
+        newest
     }
 
     /// The in-memory tree (for proofs).
@@ -612,11 +647,19 @@ impl FsLog {
                 root: head.root,
             },
             signer,
-        );
-        let per_size = self.dir.join("checkpoints").join(head.size.to_string());
+        )?;
+        self.publish_note(&note, head.size)?;
+        Ok(note)
+    }
+
+    /// Publish an already-signed checkpoint `note` for the durable head of `size`:
+    /// `checkpoints/<size>` (written once) and then `checkpoint` (replaced). Shared by
+    /// [`FsLog::sign_head`] and [`FsLog::publish_signed`].
+    fn publish_note(&self, note: &str, size: u64) -> Result<(), StoreError> {
+        let per_size = self.dir.join("checkpoints").join(size.to_string());
         match fs::read(&per_size) {
             Ok(existing) if existing == note.as_bytes() => {}
-            Ok(_) => return Err(StoreError::CheckpointExists(head.size)),
+            Ok(_) => return Err(StoreError::CheckpointExists(size)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => write_durable(
                 &per_size,
                 note.as_bytes(),
@@ -629,6 +672,37 @@ impl FsLog {
             note.as_bytes(),
             self.armed(Target::CurrentCheckpoint),
         )?;
-        Ok(note)
+        Ok(())
+    }
+
+    /// Publish a checkpoint note signed elsewhere (the `command:` signer seam of
+    /// `cotj serve`): the note's size and root must be a prefix of the durable head's
+    /// tree, checked here from the stored tiles' tree, and its origin must be this log's.
+    /// The caller has already verified the signature; a note that does not describe this
+    /// log writes nothing.
+    pub fn publish_signed(&self, note: &str) -> Result<(), StoreError> {
+        let head = self.read_head()?.ok_or(StoreError::NoHead)?;
+        let text = note.split_once("\n\n").map_or(note, |(body, _)| body);
+        let body = if text.ends_with('\n') {
+            text.to_string()
+        } else {
+            format!("{text}\n")
+        };
+        let cp = Checkpoint::parse(&body).map_err(|e| {
+            StoreError::Inconsistent(format!("signed note is not a checkpoint of this log: {e}"))
+        })?;
+        if cp.origin != self.origin || cp.size > head.size {
+            return Err(StoreError::Inconsistent(format!(
+                "signed note of size {} is not for this log at size {}",
+                cp.size, head.size
+            )));
+        }
+        if self.tree.root_at(cp.size).ok() != Some(cp.root) {
+            return Err(StoreError::Inconsistent(format!(
+                "signed note of size {} does not match the log at that size",
+                cp.size
+            )));
+        }
+        self.publish_note(note, cp.size)
     }
 }

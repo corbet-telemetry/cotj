@@ -1,0 +1,68 @@
+# PROPOSAL ONLY — not installed anywhere. The infrastructure thread takes this file
+# from the repo; nothing in slice D1 applies it. Placeholder paths/user are named so
+# the shape is reviewable; placement is the infrastructure thread's decision.
+#
+# cotj serve: the writer (intake socket + sign/upload loop in one process).
+# Arguments mirror the CLI exactly; secrets come from the environment (systemd
+# EnvironmentFile / credentials are the deployer's choice — this unit names no
+# secret and reads no config file anywhere but its arguments).
+
+[Unit]
+Description=cotj journal writer (serve)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Dedicated unprivileged user (proposal): own the log dir and socket dir only.
+User=cotj-writer
+Group=cotj-writer
+
+# The log dir and the socket dir are the ONLY writable paths. Everything else is
+# read-only under ProtectSystem=strict; PrivateTmp gives the signer subprocess a
+# private /tmp that dies with the unit.
+ExecStart=/usr/bin/cotj serve --dir /srv/cotj/log --socket /run/cotj/journal.sock --origin cotj-journal.invalid/PROPOSED-PERIOD --env PROPOSED-ENV --signer command:/usr/bin/PROPOSED-SIGNER-PROGRAM --vkey @/etc/cotj/vkey --interval 60 --s3 https://PROPOSED-ENDPOINT --bucket PROPOSED-BUCKET
+ProtectSystem=strict
+ReadWritePaths=/srv/cotj/log /run/cotj
+NoNewPrivileges=true
+PrivateTmp=true
+
+# Memory: need = README "The writer's memory is bounded by (connections x line
+# bound) + the hash index: 14 x 16,777,271 bytes ≈ 224 MiB of line buffers at the
+# extremes, plus one 32-byte hash per record". 224 MiB is the *stated worst case*
+# for line buffers alone; the hash index grows with the log (one 32-byte hash per
+# record, README J5 note) and is NOT bounded by that number — see deploy/dataset.md
+# for the record-rate assumption that sizes it. MemoryMax is therefore set to the
+# stated line-buffer worst case rounded up to the next whole 256 MiB step PLUS the
+# hash index at the dataset's stated record count, and is a proposal to revisit
+# when the period's record count is known. Source: README.md Limits section.
+MemoryMax=384M
+
+# CPU: need = one intake thread per connection (max 14, intake::limits) doing JSON
+# parse + fsync-bound appends, plus one sign/upload loop waking once a minute.
+# There is no CPU number in the README to derive from (measured RSS/CPU of serve
+# under test load are in RESULT.md). 100% (one core) covers the worst case of all
+# 14 workers appending at once without throttling acknowledgements; it is a
+# ceiling, not a rate limit the program enforces. If this cannot be derived from
+# a stated need it is listed under "could not derive" in RESULT.md.
+CPUQuota=100%
+
+# Restart on failure only: a clean SIGTERM exit 0 stays dead (systemd stop), a
+# crash restarts and re-reads the last durable head (FsLog::open).
+Restart=on-failure
+
+# TimeoutStopSec: need = above the batch in hand. A batch in hand finishes its
+# fsyncs (bounded by the store write path, not by a timer) and an in-flight signer
+# invocation is bounded by SIGNER_TIMEOUT=10s (crates/cotj/src/limits.rs, "well
+# inside the 60 s interval"); a hung upload call is bounded by upload::limits
+# (≈147s worst case, README). 180s is above the 147s upload worst case plus the
+# 10s signer bound, so systemd does not SIGKILL a batch the program was about to
+# finish. Source: README Limits + crates/cotj/src/limits.rs.
+TimeoutStopSec=180s
+
+# stdout/stderr lines only: the unit's journal collects them (no log files).
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

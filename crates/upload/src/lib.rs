@@ -11,12 +11,14 @@
 //! `verify` reads the uploaded store through `ObjectSource`, which wraps any
 //! [`ObjectStore`].
 
+pub mod dir;
 pub mod limits;
 pub mod s3;
 pub mod sigv4;
 pub mod store;
 pub mod upload;
 
+pub use dir::DirStore;
 pub use s3::{Response, S3Config, S3Store};
 pub use store::{FailAfter, MemStore, ObjectStore, StoreError};
 pub use upload::{RetryPolicy, UploadError, Uploaded, Uploader};

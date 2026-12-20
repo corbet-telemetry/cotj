@@ -492,6 +492,7 @@ fn every_checkpoint_version_is_checked() {
                 },
                 &signer(),
             )
+            .unwrap()
             .into_bytes()
         };
         // a rollback: an older signed checkpoint put again as the newest version
@@ -665,6 +666,7 @@ fn the_uploader_refuses_a_remote_that_is_ahead_forked_or_unreadable() {
             },
             &signer(),
         )
+        .unwrap()
         .as_bytes(),
     )
     .unwrap();
