@@ -1,4 +1,4 @@
-//! The upload (cut 3, slice J4): the log on srv's disk goes to the object store.
+//! The upload (cut 3, slice J4): the log on hostone's disk goes to the object store.
 //!
 //! One call uploads the GROWTH between two SIGNED sizes and nothing else:
 //!
@@ -91,7 +91,7 @@ pub struct Uploaded {
 pub struct Uploader<'a, S: ObjectStore> {
     /// The store.
     pub store: &'a S,
-    /// The log directory on srv (`store`'s layout).
+    /// The log directory on hostone (`store`'s layout).
     pub dir: PathBuf,
     /// The log's key: both checkpoints are read through it.
     pub verifier: Verifier,

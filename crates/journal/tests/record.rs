@@ -45,7 +45,7 @@ fn base(body: Body, producer: Producer) -> Record {
         schema: Schema,
         producer,
         producer_seq: JsInt::new(1).unwrap(),
-        service: ident("infra.node@production/host:fra-0"),
+        service: ident("infra.node@production/host:edge-0"),
         at_ns: Nanos(1),
         recorded_at_ns: Nanos(2),
         refs: vec![],
@@ -310,7 +310,7 @@ fn refuses_what_the_cut_forbids() {
         ),
         (
             "rules with the old applied_at",
-            mutate("rules_in_force", |v| v["applied_at"] = "srv".into()),
+            mutate("rules_in_force", |v| v["applied_at"] = "hostone".into()),
         ),
         (
             "uppercase hash",
@@ -530,7 +530,7 @@ fn numbers_above_2_53_are_never_json_numbers() {
 
 #[test]
 fn newtypes_validate_on_construction() {
-    assert!(Ident::new("srv.nb.corbet.internal").is_ok());
+    assert!(Ident::new("hostone.example.internal").is_ok());
     assert!(Ident::new("é").is_ok());
     assert!(Ident::new("a".repeat(256)).is_ok());
     assert!(Ident::new("a".repeat(257)).is_err());

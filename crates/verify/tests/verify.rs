@@ -433,7 +433,7 @@ fn an_empty_or_absent_log_has_no_checkpoint() {
 
 #[test]
 fn the_head_may_be_ahead_of_the_signed_checkpoint() {
-    // srv: 600 entries signed, then 10 appended while the key was sealed (unsigned head)
+    // hostone: 600 entries signed, then 10 appended while the key was sealed (unsigned head)
     let dir = golden("head-ahead");
     let mut log = FsLog::open(&dir, &golden_origin()).unwrap();
     let entries: Vec<Vec<u8>> = (600..610)

@@ -1,6 +1,6 @@
 //! `verify`: is this log consistent? (The command is `cotj verify`; see [`cli`].)
 //!
-//! The tree size and root always come from a signed checkpoint (or, on srv, the durable head),
+//! The tree size and root always come from a signed checkpoint (or, on hostone, the durable head),
 //! never from a proof: an RFC 6962 proof cannot bind the size by itself. From that claim the
 //! verifier rebuilds the tree from the level 0 tiles, checks every entry bundle against it, every
 //! other tile and every older checkpoint against it, and checks the producers' sequences.
@@ -546,7 +546,7 @@ pub fn verify(src: &dyn Source, cfg: &Config) -> io::Result<Report> {
         ),
     }
 
-    // 2. The durable head, where there is one (on srv): it may be ahead of the signed checkpoints.
+    // 2. The durable head, where there is one (on hostone): it may be ahead of the signed checkpoints.
     let mut head: Option<Checkpoint> = None;
     if let Some(bytes) = src.read("head")? {
         match std::str::from_utf8(&bytes)

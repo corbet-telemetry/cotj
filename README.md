@@ -16,7 +16,7 @@ a hash-chained log with signed checkpoints
 
 ## Where it runs
 
-srv writes, a copy off the machine
+hostone writes, a copy off the machine
 
 
 ## What it adopts
@@ -49,7 +49,7 @@ Notes:
 - The intake keeps one 32-byte hash per record in memory (and rescans the whole log at start and after a failed write), which is fine for a one-year period of a modest log; a log of hundreds of millions of records would need an on-disk index.
 - Only the writer may carry a `gap` in an `evidence_lost` record (`Record::validate`): a gap silences a range of another producer's sequence, so no other sender may declare one. `r` may still record `evidence_lost` without a gap.
 - Who may speak for which producer is not checked yet: any process that can open the socket can send as any producer but `writer`. Peer authentication (the socket's peer credentials mapped to the producers a group may speak for) comes later, with the deployment; until then the socket's file mode and the producers' groups are the only gate.
-- `cotj verify` must run on a quiescent log on srv (under the writer's lock or on a snapshot): a writer between its tile writes and its head leaves what `tile_beyond_coverage` reports.
+- `cotj verify` must run on a quiescent log on hostone (under the writer's lock or on a snapshot): a writer between its tile writes and its head leaves what `tile_beyond_coverage` reports.
 - A crash between the per-size checkpoint and `checkpoint` of one `sign_head` leaves exactly one per-size checkpoint ahead of `checkpoint`. `cotj verify` reports that as the note `signing_incomplete` (`Report::notes`, printed as `signing_incomplete<TAB>detail`) and stays consistent; the next `sign_head` writes the same bytes and completes the pair. Two or more per-size checkpoints ahead is `rolled_back`. The same holds when `checkpoint` does not exist yet and exactly one per-size checkpoint does (the very first signing).
 - Rollback on a plain filesystem: `FsLog::open` refuses a head that is missing or smaller than a signed per-size checkpoint, and deletes nothing then. A head replaced by an older one with no signed checkpoint beyond it cannot be told from a crash; only the object store's version history (J4) makes that visible.
 - The J4 tests run over an in-memory fake always, and over a local MinIO (versioning, compliance-mode object lock, localhost only, made-up credentials, data under `target/tmp`) when `COT_MINIO_BIN` names its binary; without it they skip. MinIO is no longer in current nixpkgs: `COT_MINIO_BIN=$(tools/oracle/minio.sh)` builds the pinned one (nixos-25.05 at a fixed revision, version 2025-10-15T17-29-55Z) and checks its version. CI must run it and set `COT_MINIO_BIN`; the MinIO cases are never skipped there.
