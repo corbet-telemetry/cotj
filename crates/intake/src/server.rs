@@ -17,7 +17,7 @@
 //! writers apart, so a stale socket file left by a crash is simply replaced.
 
 use crate::limits::Limits;
-use crate::wire::handle_line_with;
+use crate::wire::{self, REQUEST};
 use crate::{Intake, Moment};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
@@ -269,13 +269,20 @@ fn serve(
         let _ = handle.shutdown(std::net::Shutdown::Both);
         return;
     };
+    // A peer that sends requests and never reads answers must not park this worker on a write
+    // for good, holding one of the bounded connection slots: the write timeout is the stall
+    // bound, for the same reason (a local producer reads its answer promptly). Set once on
+    // this clone; writes on it time out where a healthy producer succeeds.
+    let _ = writer.set_write_timeout(Some(limits.stall_timeout));
     let mut line: Vec<u8> = Vec::new();
+    let mut carry: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
         line.clear();
         match read_line_bounded(
             &mut reader,
             &mut line,
+            &mut carry,
             &mut chunk,
             limits.max_request_line_bytes,
             limits.stall_timeout,
@@ -295,9 +302,21 @@ fn serve(
         if text.is_empty() {
             continue;
         }
-        let response = {
-            let mut guard = lock(intake);
-            handle_line_with(&mut guard, text, clock.now(), &limits)
+        // Parse (and with it enforce the batch bound) *before* taking the intake lock, so an
+        // over-long batch is refused with `E-JOURNAL-BATCH` without holding the lock and
+        // without materialising its elements (see `wire::parse_request`). The lock is taken
+        // only to append an accepted batch, which is the single-writer serialisation the
+        // lock exists for.
+        let response = match wire::parse_request(text, &limits) {
+            Ok(parsed) => {
+                if parsed.request_name() != REQUEST {
+                    wire::error_line(&format!("unknown request {:?}", parsed.request_name()))
+                } else {
+                    let mut guard = lock(intake);
+                    parsed.append_to(&mut guard, clock.now())
+                }
+            }
+            Err(e) => e.to_error_line(&limits),
         };
         if writeln!(writer, "{response}").is_err() {
             break;
@@ -327,26 +346,51 @@ enum LineOutcome {
 fn read_line_bounded(
     reader: &mut UnixStream,
     line: &mut Vec<u8>,
+    carry: &mut Vec<u8>,
     chunk: &mut [u8; 8192],
     max: usize,
     stall: Duration,
 ) -> LineOutcome {
-    let mut started = false;
+    // A line has started if some of it is already buffered: either bytes in `line` from an
+    // earlier read, or bytes left in `carry` past a previous newline (a partial next line
+    // that arrived in the same write as the previous one). Only then does the stall deadline
+    // apply; between requests the connection may idle indefinitely.
+    let mut started = !carry.is_empty();
     loop {
+        // Drain the carry first: it holds bytes read past a previous newline. A newline in
+        // it completes a line without touching the socket (and so without any deadline).
+        if !carry.is_empty() {
+            if let Some(pos) = carry.iter().position(|&b| b == b'\n') {
+                if line.len() + pos > max {
+                    return LineOutcome::Overlong;
+                }
+                line.extend_from_slice(&carry[..pos]);
+                carry.drain(..=pos);
+                return LineOutcome::Line;
+            }
+            if line.len() + carry.len() > max {
+                return LineOutcome::Overlong;
+            }
+            line.extend_from_slice(carry);
+            carry.clear();
+            started = true;
+        }
         let _ = reader.set_read_timeout(if started { Some(stall) } else { None });
         match reader.read(chunk) {
             Ok(0) => return LineOutcome::EofOrError,
             Ok(n) => {
                 let data = &chunk[..n];
                 if let Some(pos) = data.iter().position(|&b| b == b'\n') {
-                    // Bytes after the newline belong to the next line; they are not held
-                    // across calls (a producer writes one line per request and waits for
-                    // the answer, so in practice there are none).
+                    // Bytes after the newline belong to the next line: they stay in `carry`
+                    // for the next call, counted against that line's bound when drained.
+                    // The line in progress plus at most one read chunk is ever held beyond
+                    // `max`, and the carry is at most the remainder of one chunk.
                     let take = &data[..pos];
                     if line.len() + take.len() > max {
                         return LineOutcome::Overlong;
                     }
                     line.extend_from_slice(take);
+                    carry.extend_from_slice(&data[pos + 1..]);
                     return LineOutcome::Line;
                 }
                 if line.len() + data.len() > max {

@@ -128,20 +128,37 @@ impl Default for RetryPolicy {
     }
 }
 
+/// Whether a failed store call is worth retrying (see [`Uploader::call`]): a transport failure,
+/// or a status a retry can change (5xx, 408, 429). Everything else — other statuses, an
+/// unreadable answer, an injected kill — goes to the caller at once.
+fn is_retryable(e: &StoreError) -> bool {
+    match e {
+        StoreError::Transport(_) => true,
+        StoreError::Status { status, .. } => *status == 408 || *status == 429 || *status >= 500,
+        StoreError::Answer(_) | StoreError::Killed(_) => false,
+    }
+}
+
 impl<S: ObjectStore> Uploader<'_, S> {
     /// Run one store call under the retry policy: up to `retry.max_attempts` attempts,
     /// waiting `retry.backoff(attempt)` between them (never after the last). The last error
-    /// is returned to the caller; the next upload cycle retries again. Only store failures
-    /// are retried — a `Killed` fault injected by a test double is a store failure like any
-    /// other to this loop, which is why the upload tests that kill a call mid-way count
-    /// attempts, not cycles (see `crates/verify/tests/object_store.rs`).
+    /// is returned to the caller; the next upload cycle retries again.
+    ///
+    /// Only retryable failures are retried: a `Transport` error (the request did not complete:
+    /// connection, TLS, timeout) and an error status that a retry can change — HTTP 5xx, 408
+    /// and 429. Every other status (400, 403, …) goes to the caller at once: retrying a wrong
+    /// credential or a malformed request only costs the backoff sleeps, and the next upload
+    /// cycle would repeat them. A `Killed` fault injected by a test double is not retried
+    /// either: it stands for a process going away, and the next upload cycle is the retry.
     fn call<T>(&self, f: impl Fn() -> Result<T, StoreError>) -> Result<T, StoreError> {
         let mut attempt = 0;
         loop {
             attempt += 1;
             match f() {
                 Ok(v) => return Ok(v),
-                Err(e) if attempt >= self.retry.max_attempts.max(1) => return Err(e),
+                Err(e) if !is_retryable(&e) || attempt >= self.retry.max_attempts.max(1) => {
+                    return Err(e);
+                }
                 Err(_) => (self.retry.sleep)((self.retry.backoff)(attempt)),
             }
         }

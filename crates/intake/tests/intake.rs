@@ -1094,3 +1094,355 @@ fn finished_workers_are_reaped_and_the_handle_list_stays_bounded() {
     let intake = server.stop();
     assert_eq!(entries(&intake).len(), 31);
 }
+
+// ---- F1: two and a half lines in one write ----
+
+/// Build the request line for `records` (canonical record bytes) as the wire format has it, no
+/// newline.
+fn request_line(records: &[Vec<u8>]) -> String {
+    let body: Vec<&str> = records
+        .iter()
+        .map(|r| std::str::from_utf8(r).unwrap())
+        .collect();
+    format!(
+        r#"{{"request":"{REQUEST}","records":[{}]}}"#,
+        body.join(",")
+    )
+}
+
+#[test]
+fn two_and_a_half_lines_in_one_write_get_three_answers_in_order() {
+    // F1: the bounded reader used to drop every byte after the first newline of a read, so two
+    // request lines in one write got one answer (the second silently lost) and a partial third
+    // line corrupted the next. Now the bytes past the newline stay in a per-connection carry.
+    let dir = sock_scratch("bound-carry");
+    let server = start_bounded(&dir, bound_limits());
+    let mut stream = UnixStream::connect(sock(&dir)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+
+    let l1 = request_line(&[svc(1)]);
+    let l2 = request_line(&[svc(2)]);
+    let l3 = request_line(&[svc(3)]);
+    let half = l3.len() / 2;
+    // Two full lines and the first half of a third, in ONE write.
+    stream
+        .write_all(format!("{l1}\n{l2}\n{}", &l3[..half]).as_bytes())
+        .unwrap();
+    stream.flush().unwrap();
+    let mut answers: Vec<Value> = Vec::new();
+    for expect_tree in [1u64, 2] {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let v: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["tree_size"], expect_tree, "{v}");
+        assert_eq!(v["results"][0]["status"], "appended", "{v}");
+        answers.push(v);
+    }
+    // The third line completes in a later write; the carry survives.
+    stream
+        .write_all(format!("{}\n", &l3[half..]).as_bytes())
+        .unwrap();
+    stream.flush().unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let v: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(v["tree_size"], 3, "{v}");
+    assert_eq!(v["results"][0]["status"], "appended", "{v}");
+    answers.push(v);
+    assert_eq!(answers.len(), 3);
+    drop(reader);
+    drop(stream);
+    let intake = server.stop();
+    assert_eq!(entries(&intake).len(), 3);
+}
+
+#[test]
+fn a_line_at_the_bound_followed_by_a_second_line_in_the_same_write_is_served() {
+    let dir = sock_scratch("bound-carry-exact");
+    // The real line bound, with the second line in the same write.
+    let server = start_bounded(&dir, Limits::default());
+    let prefix = format!(r#"{{"request":"{REQUEST}","records":[{{"pad":""#);
+    let suffix = "\"}]}";
+    let pad = MAX_REQUEST_LINE_BYTES - prefix.len() - suffix.len();
+    let exact = format!("{prefix}{}{suffix}", "x".repeat(pad));
+    assert_eq!(exact.len(), MAX_REQUEST_LINE_BYTES);
+    let second = request_line(&[svc(1)]);
+    let mut stream = UnixStream::connect(sock(&dir)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    stream
+        .write_all(format!("{exact}\n{second}\n").as_bytes())
+        .unwrap();
+    stream.flush().unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let v: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(v["results"][0]["status"], "refused", "{v}");
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let v: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(v["results"][0]["status"], "appended", "{v}");
+    assert_eq!(server.overlong_lines(), 0);
+    drop(reader);
+    drop(stream);
+    server.stop();
+}
+
+#[test]
+fn a_partial_line_left_in_the_carry_counts_as_started_for_the_stall_bound() {
+    // Bytes left in the carry that are a partial line count as started: if the peer then sends
+    // nothing, the stall bound closes the connection.
+    let dir = sock_scratch("bound-carry-stall");
+    let limits = bound_limits();
+    let server = start_bounded(&dir, limits);
+    let mut stream = UnixStream::connect(sock(&dir)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let l1 = request_line(&[svc(1)]);
+    // One full line and a partial second line in one write; then nothing.
+    stream
+        .write_all(format!("{l1}\n{{\"request\":").as_bytes())
+        .unwrap();
+    stream.flush().unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let v: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(v["results"][0]["status"], "appended", "{v}");
+    // The partial line in the carry is started, so after the stall bound the connection closes:
+    // the next read on the client sees EOF rather than a hang.
+    let mut byte = [0u8; 1];
+    let closed = loop {
+        match reader.read(&mut byte) {
+            Ok(0) => break true,
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => break true,
+            Err(_) => break false,
+        }
+    };
+    assert!(closed, "partial line in the carry did not stall-close");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while server.stalled_lines() == 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(server.stalled_lines(), 1);
+    drop(reader);
+    drop(stream);
+    server.stop();
+}
+
+// ---- F3: the batch bound is enforced while parsing ----
+
+fn vm_hwm_kib() -> u64 {
+    // Peak resident set size (VmHWM) from /proc/self/status, in KiB.
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
+            return rest
+                .trim()
+                .trim_end_matches(" kB")
+                .parse()
+                .expect("VmHWM value");
+        }
+    }
+    panic!("no VmHWM in /proc/self/status");
+}
+
+#[test]
+fn a_pathological_overlong_batch_is_refused_while_parsing_and_memory_stays_bounded() {
+    // F3: a ~16,777,271-byte line of 8.4 million tiny (`""`-like) record entries. Before the
+    // fix the whole line was parsed into a `Vec` of every element (peak +~165 MiB) before the
+    // batch bound was checked, under the intake lock. Now the visitor errors at element
+    // MAX_BATCH_RECORDS+1, the server refuses before taking the lock, and nothing past the
+    // bound is materialised.
+    //
+    // The line is 8,388,000 entries of `0` (1 byte each + comma) inside the request framing:
+    // 54 (prefix) + 8,388,000 + 8,387,999 (commas) + 2 (suffix) ≈ 16,776,055 bytes, within
+    // MAX_REQUEST_LINE_BYTES, so the line bound itself does not fire — the batch bound does.
+    let dir = sock_scratch("bound-batch-pathological");
+    let server = start_bounded(&dir, Limits::default());
+    let mut stream = UnixStream::connect(sock(&dir)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+
+    let tiny_count = 8_388_000usize;
+    let mut line_bytes: Vec<u8> = Vec::with_capacity(16_800_000);
+    line_bytes.extend_from_slice(format!(r#"{{"request":"{REQUEST}","records":["#).as_bytes());
+    for i in 0..tiny_count {
+        if i > 0 {
+            line_bytes.push(b',');
+        }
+        line_bytes.push(b'0');
+    }
+    line_bytes.extend_from_slice(b"]}");
+    assert!(
+        line_bytes.len() <= MAX_REQUEST_LINE_BYTES,
+        "{} > {MAX_REQUEST_LINE_BYTES}",
+        line_bytes.len()
+    );
+
+    // VmHWM is a high-water mark: it never goes down, so measure before the refusal and after.
+    // Growth is asserted < 32 MiB: the accepted prefix is 256 tiny entries plus serde's
+    // per-element bookkeeping, and the line itself is already held by the server as the read
+    // buffer (that is the counted line bound, not batch materialisation). Without the fix this
+    // grew by ~165 MiB; 32 MiB leaves headroom for allocator arenas while still failing the
+    // old code by a wide margin.
+    let before = vm_hwm_kib();
+    stream.write_all(&line_bytes).unwrap();
+    stream.write_all(b"\n").unwrap();
+    stream.flush().unwrap();
+    let mut answer = String::new();
+    reader.read_line(&mut answer).unwrap();
+    let v: Value = serde_json::from_str(&answer).unwrap();
+    let after = vm_hwm_kib();
+    assert!(
+        v["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("E-JOURNAL-BATCH")),
+        "{v}"
+    );
+    assert!(v.get("results").is_none(), "{v}");
+    // The connection stays open and the next valid request is served.
+    let mut client = Client {
+        stream: stream.try_clone().unwrap(),
+        reader: BufReader::new(stream.try_clone().unwrap()),
+    };
+    let answer = client.append(&[svc(1)]);
+    assert_eq!(answer["results"][0]["status"], "appended", "{answer}");
+    let growth_kib = after.saturating_sub(before);
+    eprintln!("F3 VmHWM: before {before} KiB, after {after} KiB, growth {growth_kib} KiB");
+    assert!(
+        growth_kib < 32 * 1024,
+        "VmHWM grew {growth_kib} KiB (allowed < 32768 KiB): before {before} KiB, after {after} KiB"
+    );
+    drop(reader);
+    drop(stream);
+    let intake = server.stop();
+    assert_eq!(entries(&intake).len(), 1);
+}
+
+#[test]
+fn a_batch_of_exactly_max_records_is_accepted() {
+    let dir = sock_scratch("bound-batch-exact");
+    let server = start_bounded(&dir, Limits::default());
+    let mut client = Client::connect(&sock(&dir));
+    let records: Vec<Vec<u8>> = (1..=MAX_BATCH_RECORDS as u64).map(svc).collect();
+    let answer = client.append(&records);
+    assert_eq!(
+        answer["results"].as_array().unwrap().len(),
+        MAX_BATCH_RECORDS
+    );
+    assert!(
+        answer["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["status"] == "appended"),
+        "{answer}"
+    );
+    drop(client);
+    let intake = server.stop();
+    assert_eq!(entries(&intake).len(), MAX_BATCH_RECORDS);
+}
+
+// ---- N3: a write timeout on the accepted stream ----
+
+#[test]
+fn a_peer_that_never_reads_answers_does_not_park_the_worker_for_good() {
+    // N3: a peer that sends requests and never reads answers can fill the socket send buffer
+    // and park its worker on a write, holding one of the bounded connection slots. The fix
+    // sets a write timeout equal to the stall bound on the accepted stream, so the worker's
+    // write fails after the bound and the connection closes — freeing the slot for a real
+    // producer.
+    //
+    // Making the buffer fill: the server allows ONE connection here, and the peer floods
+    // requests whose answers are large (a full MAX_BATCH_RECORDS batch, whose answer carries
+    // 256 outcomes). The peer never reads, so the server's send buffer fills after a few
+    // thousand answers; without the write timeout the worker parks on `writeln!` holding the
+    // only slot (and the peer's writes keep succeeding into the kernel buffer until the
+    // server stops reading — which it does, parked on the write). With the timeout the
+    // worker's write fails after the stall bound, it exits and closes its side, and the
+    // peer's writes then fail. The flood is bounded by count and by a deadline; the
+    // assertion below names the count if the buffer never filled, rather than faking it.
+    let dir = sock_scratch("bound-write-timeout");
+    let limits = Limits {
+        max_connections: 1,
+        stall_timeout: Duration::from_millis(300),
+        ..Limits::default()
+    };
+    let server = start_bounded(&dir, limits);
+    // A peer that never reads: it writes requests and discards nothing.
+    let mut peer = UnixStream::connect(sock(&dir)).unwrap();
+    peer.set_write_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let big: Vec<Vec<u8>> = (1..=MAX_BATCH_RECORDS as u64).map(svc).collect();
+    let line = format!("{}\n", request_line(&big));
+    // Flood until the server closes the connection (its write timed out and the worker
+    // exited: the peer's writes then fail with BrokenPipe), or a generous bound is reached.
+    // A peer-side write timeout (WouldBlock/TimedOut) is NOT the server closing: it means the
+    // buffer filled but the server is still parked on its write holding the slot — exactly
+    // the pre-fix behaviour. The deadline bounds the whole flood so the distinction is
+    // observed promptly in both directions.
+    let started = std::time::Instant::now();
+    let mut sent = 0usize;
+    let mut closed_by_server = false;
+    let mut peer_timed_out = false;
+    while started.elapsed() < Duration::from_secs(60) {
+        match peer.write_all(line.as_bytes()) {
+            Ok(()) => sent += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
+                closed_by_server = true;
+                break;
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                peer_timed_out = true;
+                break;
+            }
+            Err(_) => {
+                closed_by_server = true;
+                break;
+            }
+        }
+        if sent > 500_000 {
+            break;
+        }
+    }
+    eprintln!(
+        "write-timeout flood: sent {sent} requests in {:?}, closed_by_server={closed_by_server}, peer_timed_out={peer_timed_out}",
+        started.elapsed()
+    );
+    // The server-side effect of the timeout is directly observable: the worker exited and
+    // closed its side, so the peer's writes fail with BrokenPipe (or, if the buffer never
+    // filled, this assertion fails and names the count — it is not faked).
+    assert!(
+        closed_by_server && !peer_timed_out,
+        "peer wrote {sent} requests, closed_by_server={closed_by_server}, peer_timed_out={peer_timed_out}: \
+         expected a server-side close (BrokenPipe), not a peer-side timeout"
+    );
+    std::thread::sleep(Duration::from_secs(1));
+    drop(peer);
+    // The slot is free: a new connection is served. (The flood's first batch already appended
+    // svc(1), so this is a duplicate acknowledgement — either way it was served.)
+    let mut client = Client::connect(&sock(&dir));
+    let answer = client.append(&[svc(1)]);
+    assert!(
+        matches!(
+            answer["results"][0]["status"].as_str(),
+            Some("appended" | "duplicate")
+        ),
+        "{answer}"
+    );
+    drop(client);
+    server.stop();
+}

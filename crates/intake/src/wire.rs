@@ -28,19 +28,183 @@
 
 use crate::limits::Limits;
 use crate::{Answer, Intake, Moment, Outcome};
-use serde::Deserialize;
+use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
+use std::fmt;
 
 /// The request name and version.
 pub const REQUEST: &str = "corbet.cot.journal.append/1.0";
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Request<'a> {
+/// Marker returned by [`parse_request`] when the batch bound fired during the parse, kept
+/// distinct from a merely malformed line. The server maps this to the `E-JOURNAL-BATCH` line
+/// and keeps the connection open.
+#[derive(Debug)]
+pub(crate) enum ParseError {
+    BatchTooLarge,
+    Json(serde_json::Error),
+}
+
+impl ParseError {
+    /// The stable `E-JOURNAL-BATCH` error line for this refusal.
+    pub(crate) fn batch_error_line(&self, limits: &Limits) -> String {
+        error_line(&format!(
+            "E-JOURNAL-BATCH: over the limit of {} records",
+            limits.max_batch_records
+        ))
+    }
+
+    /// The error line for a batch over the bound under `limits`.
+    pub(crate) fn to_error_line(&self, limits: &Limits) -> String {
+        match self {
+            ParseError::BatchTooLarge => self.batch_error_line(limits),
+            ParseError::Json(e) => error_line(&format!("not an append request: {e}")),
+        }
+    }
+}
+
+/// The `records` sequence, counted *while* parsing: the visitor errors as soon as the
+/// (limit + 1)-th element is seen, so an over-long batch never materialises its elements (no
+/// `Vec` of all of them) and the error aborts the parse at that point rather than after the
+/// whole line has been read. Memory stays bounded by the bound, not by the sender's element
+/// count.
+struct BoundedRecords {
+    max: usize,
+}
+
+impl<'de> Visitor<'de> for BoundedRecords {
+    type Value = Vec<&'de RawValue>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a sequence of records within the batch bound")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut out: Vec<&'de RawValue> = Vec::new();
+        while let Some(record) = seq.next_element()? {
+            if out.len() >= self.max {
+                return Err(de::Error::custom("E-JOURNAL-BATCH"));
+            }
+            out.push(record);
+        }
+        Ok(out)
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for BoundedRecords {
+    type Value = Vec<&'de RawValue>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_seq(self)
+    }
+}
+
+/// One parsed append request.
+pub(crate) struct ParsedRequest<'a> {
     request: String,
-    #[serde(borrow)]
     records: Vec<&'a RawValue>,
+}
+
+impl ParsedRequest<'_> {
+    /// The request name as parsed.
+    pub(crate) fn request_name(&self) -> &str {
+        &self.request
+    }
+
+    /// Append this already-parsed batch to `intake` and give the response line. The caller
+    /// holds the intake lock for exactly this; parsing (and with it the batch-bound check)
+    /// happened before the lock was taken.
+    pub(crate) fn append_to(self, intake: &mut Intake, now: Moment) -> String {
+        let records: Vec<&[u8]> = self.records.iter().map(|r| r.get().as_bytes()).collect();
+        match intake.append(&records, now) {
+            Ok(answer) => answer_line(&answer),
+            Err(e) => error_line(&e.to_string()),
+        }
+    }
+}
+
+/// A seed that parses the request object, threading the batch bound to the `records` field.
+/// Field handling (unknown fields refused, missing and duplicate fields refused) matches what
+/// the old `#[derive(Deserialize)] #[serde(deny_unknown_fields)]` did; the derive cannot count
+/// the `records` sequence while parsing, which is why this is hand-written.
+struct RequestSeed {
+    max_batch_records: usize,
+}
+
+impl<'de> DeserializeSeed<'de> for RequestSeed {
+    type Value = ParsedRequest<'de>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct RequestVisitor {
+            max_batch_records: usize,
+        }
+
+        impl<'de> Visitor<'de> for RequestVisitor {
+            type Value = ParsedRequest<'de>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an append request object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut request: Option<String> = None;
+                let mut records: Option<Vec<&'de RawValue>> = None;
+                while let Some(key) = map.next_key::<&str>()? {
+                    match key {
+                        "request" => {
+                            if request.is_some() {
+                                return Err(de::Error::duplicate_field("request"));
+                            }
+                            request = Some(map.next_value()?);
+                        }
+                        "records" => {
+                            if records.is_some() {
+                                return Err(de::Error::duplicate_field("records"));
+                            }
+                            records = Some(map.next_value_seed(BoundedRecords {
+                                max: self.max_batch_records,
+                            })?);
+                        }
+                        other => {
+                            return Err(de::Error::unknown_field(other, &["request", "records"]));
+                        }
+                    }
+                }
+                let request = request.ok_or_else(|| de::Error::missing_field("request"))?;
+                let records = records.ok_or_else(|| de::Error::missing_field("records"))?;
+                Ok(ParsedRequest { request, records })
+            }
+        }
+
+        deserializer.deserialize_map(RequestVisitor {
+            max_batch_records: self.max_batch_records,
+        })
+    }
+}
+
+/// Parse one request line under `limits`, enforcing the batch bound *during* the parse (see
+/// [`BoundedRecords`]). Public within the crate so the server can parse *before* taking the
+/// intake lock: an over-long batch is then refused with `E-JOURNAL-BATCH` without ever holding
+/// the lock, and the lock is held only to append an accepted batch.
+pub(crate) fn parse_request<'a>(
+    line: &'a [u8],
+    limits: &Limits,
+) -> Result<ParsedRequest<'a>, ParseError> {
+    let seed = RequestSeed {
+        max_batch_records: limits.max_batch_records,
+    };
+    match seed.deserialize(&mut serde_json::Deserializer::from_slice(line)) {
+        Ok(request) => Ok(request),
+        Err(e) => {
+            // `serde_json` erases the visitor's error type into its own; the marker survives
+            // only as the message this visitor raised it with.
+            if e.to_string().contains("E-JOURNAL-BATCH") {
+                Err(ParseError::BatchTooLarge)
+            } else {
+                Err(ParseError::Json(e))
+            }
+        }
+    }
 }
 
 fn outcome_json(o: &Outcome) -> Value {
@@ -82,26 +246,18 @@ pub fn handle_line(intake: &mut Intake, line: &[u8], now: Moment) -> String {
 }
 
 /// Serve one request line under `limits`. An over-long batch is refused with the stable word
-/// `E-JOURNAL-BATCH`: nothing is appended and the caller keeps the connection open for the next
-/// request (see [`crate::limits::MAX_BATCH_RECORDS`]).
+/// `E-JOURNAL-BATCH`: nothing is appended and the caller (the server) keeps the connection open
+/// for the next request (see [`crate::limits::MAX_BATCH_RECORDS`]). The bound is enforced while
+/// parsing, so by the time this returns `E-JOURNAL-BATCH` no element past the bound was ever
+/// materialised. The server parses before taking the intake lock (see [`parse_request`]); this
+/// convenience entry point parses and appends under the caller's lock.
 pub fn handle_line_with(intake: &mut Intake, line: &[u8], now: Moment, limits: &Limits) -> String {
-    let request: Request = match serde_json::from_slice(line) {
+    let request = match parse_request(line, limits) {
         Ok(r) => r,
-        Err(e) => return error_line(&format!("not an append request: {e}")),
+        Err(e) => return e.to_error_line(limits),
     };
     if request.request != REQUEST {
         return error_line(&format!("unknown request {:?}", request.request));
     }
-    if request.records.len() > limits.max_batch_records {
-        return error_line(&format!(
-            "E-JOURNAL-BATCH: {} records, the limit is {}",
-            request.records.len(),
-            limits.max_batch_records
-        ));
-    }
-    let records: Vec<&[u8]> = request.records.iter().map(|r| r.get().as_bytes()).collect();
-    match intake.append(&records, now) {
-        Ok(answer) => answer_line(&answer),
-        Err(e) => error_line(&e.to_string()),
-    }
+    request.append_to(intake, now)
 }
