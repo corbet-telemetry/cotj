@@ -68,6 +68,9 @@ pub enum StoreError {
     /// was published. The intake is unaffected; the next signing cycle retries.
     #[error("signer refused: {0}")]
     SignRefused(#[from] SignRefused),
+    /// A write was asked of a log opened with [`FsLog::open_read_only`].
+    #[error("log opened read-only")]
+    ReadOnly,
     /// A fault armed with [`FsLog::inject_fault`] stopped the writer here (tests only).
     #[error("injected fault: {0:?}")]
     Injected(Fault),
@@ -125,7 +128,7 @@ pub struct Head {
     pub root: Hash,
 }
 
-/// A log open for writing.
+/// A log open for writing ([`FsLog::open`]) or for reading only ([`FsLog::open_read_only`]).
 pub struct FsLog {
     dir: PathBuf,
     origin: String,
@@ -134,7 +137,8 @@ pub struct FsLog {
     tail: Vec<Vec<u8>>,
     head: Option<Head>,
     fault: Cell<Option<Fault>>,
-    _lock: File,
+    /// The writer lock; `None` for a reader, which takes none.
+    _lock: Option<File>,
 }
 
 fn fsync_dir(dir: &Path) -> Result<(), StoreError> {
@@ -199,6 +203,9 @@ impl FsLog {
     /// Open (or start) the log in `dir` under `origin`, taking the writer lock and rebuilding the
     /// tree from the level 0 tiles the head covers. Fails if the tiles do not rebuild to the
     /// head's root.
+    ///
+    /// A process that only reads the log (and may run while a writer is alive) must use
+    /// [`FsLog::open_read_only`]: this call takes the writer lock and repairs the directory.
     pub fn open(dir: impl Into<PathBuf>, origin: &str) -> Result<FsLog, StoreError> {
         let dir = dir.into();
         create_dirs(&dir)?;
@@ -219,7 +226,7 @@ impl FsLog {
             tail: Vec::new(),
             head: None,
             fault: Cell::new(None),
-            _lock: lock,
+            _lock: Some(lock),
         };
         let head = log.read_head()?;
         log.check_head_against_signed(head.as_ref())?;
@@ -230,6 +237,69 @@ impl FsLog {
             log.head = Some(head);
         }
         Ok(log)
+    }
+
+    /// Open the log in `dir` for reading only, while a writer may be alive. It takes no lock,
+    /// creates nothing (a missing directory is an error that names it) and deletes nothing:
+    /// temporary files and tiles beyond the head are left as found, they belong to the writer's
+    /// recovery. It reads the head, checks it against the signed checkpoints, rebuilds the tree
+    /// and verifies every tile the head covers, as [`FsLog::open`] does, and keeps that snapshot:
+    /// the log it returns does not move when the writer appends later. Every write method of
+    /// the returned log fails with [`StoreError::ReadOnly`].
+    ///
+    /// Why a reader that reads the head first and the tiles after sees a consistent log:
+    /// `append` writes every entry bundle and hash tile of a batch (each through a temporary
+    /// name, fsynced, renamed, its directory fsynced) and only then renames the new head into
+    /// place, atomically, so a reader sees the old head or the new one whole, and the head it
+    /// reads is never ahead of the files it names. No writer step touches a file the durable head
+    /// covers: a batch writes only files that reach beyond the old head (a new partial width or a
+    /// new tile), the older partial widths stay on disk, and the writer's restart rule
+    /// (`discard_beyond`) runs only under the lock and deletes only what the head does
+    /// not cover (the durable head never goes backwards, so a file covered by the head a reader
+    /// read is covered by every later head). A reader therefore finds every file its head covers,
+    /// unchanged, however far the writer has appended since. Two things are not covered by that
+    /// argument and are handled here: (1) the signed checkpoints. A checkpoint of size S is
+    /// signed from a durable head of at least S, so the reader lists the checkpoints BEFORE it
+    /// reads the head: the head it then reads is at least the newest signed size it saw. In the
+    /// other order a writer that appends and signs between the two reads makes a head look
+    /// smaller than a signed checkpoint, a false rollback. (2) a directory listing while the
+    /// writer renames files in it: a file that is gone by the time it is looked at is a
+    /// temporary name (never a covered file) and is skipped.
+    pub fn open_read_only(dir: impl Into<PathBuf>, origin: &str) -> Result<FsLog, StoreError> {
+        let dir = dir.into();
+        match fs::metadata(&dir) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => {
+                return Err(io_err(&dir)(io::Error::new(
+                    io::ErrorKind::NotADirectory,
+                    "not a directory",
+                )));
+            }
+            Err(e) => return Err(io_err(&dir)(e)),
+        }
+        let mut log = FsLog {
+            dir,
+            origin: origin.to_string(),
+            tree: Tree::new(),
+            tail: Vec::new(),
+            head: None,
+            fault: Cell::new(None),
+            _lock: None,
+        };
+        let newest_signed = log.newest_signed_size()?;
+        let head = log.read_head()?;
+        Self::check_head_against_size(head.as_ref(), newest_signed)?;
+        if let Some(head) = head {
+            log.rebuild(&head)?;
+            log.verify_tiles(&head)?;
+            log.head = Some(head);
+        }
+        Ok(log)
+    }
+
+    /// Whether this log was opened with [`FsLog::open_read_only`].
+    fn read_only(&self) -> bool {
+        self._lock.is_none()
     }
 
     /// Arm a fault for the next operation it names (a test seam, see [`Fault`]). It stays armed
@@ -286,15 +356,12 @@ impl FsLog {
         &self.tree
     }
 
-    /// A signed checkpoint says how much the log held when it was signed. A head that is missing
-    /// or smaller than that is not a crash (a crash never loses a durable head, and signing is
-    /// from the durable head): the head file was lost or replaced. Refuse to open, and above all
-    /// delete nothing: the tiles are the evidence.
-    fn check_head_against_signed(&self, head: Option<&Head>) -> Result<(), StoreError> {
+    /// The size of the newest signed checkpoint in `checkpoints/` (0 if there is none).
+    fn newest_signed_size(&self) -> Result<u64, StoreError> {
         let dir = self.dir.join("checkpoints");
         let rd = match fs::read_dir(&dir) {
             Ok(rd) => rd,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
             Err(e) => return Err(io_err(&dir)(e)),
         };
         let mut newest_signed = 0;
@@ -308,6 +375,18 @@ impl FsLog {
                 newest_signed = newest_signed.max(size);
             }
         }
+        Ok(newest_signed)
+    }
+
+    /// A signed checkpoint says how much the log held when it was signed. A head that is missing
+    /// or smaller than that is not a crash (a crash never loses a durable head, and signing is
+    /// from the durable head): the head file was lost or replaced. Refuse to open, and above all
+    /// delete nothing: the tiles are the evidence.
+    fn check_head_against_signed(&self, head: Option<&Head>) -> Result<(), StoreError> {
+        Self::check_head_against_size(head, self.newest_signed_size()?)
+    }
+
+    fn check_head_against_size(head: Option<&Head>, newest_signed: u64) -> Result<(), StoreError> {
         let size = head.map_or(0, |h| h.size);
         if size < newest_signed {
             let have = match head {
@@ -428,7 +507,12 @@ impl FsLog {
             for entry in rd {
                 let entry = entry.map_err(io_err(&dir))?;
                 let path = entry.path();
-                let kind = entry.file_type().map_err(io_err(&path))?;
+                let kind = match entry.file_type() {
+                    Ok(k) => k,
+                    // renamed away by a writer since the listing: a temporary name
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(io_err(&path)(e)),
+                };
                 if kind.is_symlink() {
                     continue;
                 }
@@ -568,6 +652,9 @@ impl FsLog {
     /// entries be acknowledged. On failure the in-memory tree is rolled back; files already
     /// written lie beyond the durable head and are overwritten by the next attempt.
     pub fn append(&mut self, entries: &[Vec<u8>]) -> Result<Head, StoreError> {
+        if self.read_only() {
+            return Err(StoreError::ReadOnly);
+        }
         let old = self.tree.size();
         if entries.is_empty() {
             return self.head.clone().ok_or(StoreError::NoHead);
@@ -620,6 +707,9 @@ impl FsLog {
 
     /// Replace the head file, but only if it still is what this writer last saw.
     fn write_head(&self, new: &Head) -> Result<(), StoreError> {
+        if self.read_only() {
+            return Err(StoreError::ReadOnly);
+        }
         if self.read_head()? != self.head {
             return Err(StoreError::HeadChanged);
         }
@@ -639,6 +729,9 @@ impl FsLog {
     /// Sign the durable head and publish it: `checkpoints/<size>` (written once) and then
     /// `checkpoint` (replaced). The head is read from disk, not from memory. Returns the note.
     pub fn sign_head(&self, signer: &dyn NoteSigner) -> Result<String, StoreError> {
+        if self.read_only() {
+            return Err(StoreError::ReadOnly);
+        }
         let head = self.read_head()?.ok_or(StoreError::NoHead)?;
         let note = sign_checkpoint(
             &Checkpoint {
@@ -656,6 +749,9 @@ impl FsLog {
     /// `checkpoints/<size>` (written once) and then `checkpoint` (replaced). Shared by
     /// [`FsLog::sign_head`] and [`FsLog::publish_signed`].
     fn publish_note(&self, note: &str, size: u64) -> Result<(), StoreError> {
+        if self.read_only() {
+            return Err(StoreError::ReadOnly);
+        }
         let per_size = self.dir.join("checkpoints").join(size.to_string());
         match fs::read(&per_size) {
             Ok(existing) if existing == note.as_bytes() => {}
@@ -681,6 +777,9 @@ impl FsLog {
     /// The caller has already verified the signature; a note that does not describe this
     /// log writes nothing.
     pub fn publish_signed(&self, note: &str) -> Result<(), StoreError> {
+        if self.read_only() {
+            return Err(StoreError::ReadOnly);
+        }
         let head = self.read_head()?.ok_or(StoreError::NoHead)?;
         let text = note.split_once("\n\n").map_or(note, |(body, _)| body);
         let body = if text.ends_with('\n') {
