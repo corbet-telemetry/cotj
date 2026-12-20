@@ -10,7 +10,10 @@ use crate::sigv4::{self, Request};
 use crate::store::{ObjectStore, StoreError};
 
 /// Where and as whom.
-#[derive(Clone, Debug)]
+///
+/// `Debug` is written by hand: the access key and the secret key print as `<redacted>`, so a
+/// `{:?}` of a config (in a log line, a panic message, a test failure) never carries them.
+#[derive(Clone)]
 pub struct S3Config {
     /// `http://host:port` or `https://host`, no trailing slash.
     pub endpoint: String,
@@ -24,6 +27,19 @@ pub struct S3Config {
     pub access_key: String,
     /// The secret key.
     pub secret_key: String,
+}
+
+impl std::fmt::Debug for S3Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("S3Config")
+            .field("endpoint", &self.endpoint)
+            .field("bucket", &self.bucket)
+            .field("prefix", &self.prefix)
+            .field("region", &self.region)
+            .field("access_key", &"<redacted>")
+            .field("secret_key", &"<redacted>")
+            .finish()
+    }
 }
 
 /// A store in one bucket under one prefix.
@@ -354,5 +370,30 @@ impl ObjectStore for S3Store {
             out.push(r.body);
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_of_a_config_never_prints_the_keys() {
+        let cfg = S3Config {
+            endpoint: "http://127.0.0.1:9000".into(),
+            bucket: "evidence".into(),
+            prefix: "cot".into(),
+            region: "us-east-1".into(),
+            access_key: "ACCESS-SENTINEL-AK".into(),
+            secret_key: "SECRET-SENTINEL-SK".into(),
+        };
+        let shown = format!("{cfg:?} {cfg:#?}");
+        assert!(!shown.contains("ACCESS-SENTINEL-AK"), "{shown}");
+        assert!(!shown.contains("SECRET-SENTINEL-SK"), "{shown}");
+        assert_eq!(shown.matches("<redacted>").count(), 4, "{shown}");
+        // every other field still prints
+        for field in ["http://127.0.0.1:9000", "evidence", "cot", "us-east-1"] {
+            assert!(shown.contains(field), "{field} missing: {shown}");
+        }
     }
 }

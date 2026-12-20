@@ -643,3 +643,120 @@ fn per_size_checkpoints_are_consistent_with_each_other() {
     }
     assert_eq!(TILE_WIDTH, 256);
 }
+
+// ---- publish_signed: the three refusals, each writes nothing ----
+
+/// A signed note for `origin`/`size`/`root`, signed by a key named after that origin.
+fn note_for(origin: &str, size: u64, root: journal::Hash) -> String {
+    let seed: [u8; 32] = Sha256::digest(b"cotj d1fix publish_signed key, not a secret").into();
+    let signer = Ed25519Signer::from_seed(origin, seed).unwrap();
+    journal::note::sign_checkpoint(
+        &journal::note::Checkpoint {
+            origin: origin.to_string(),
+            size,
+            root,
+        },
+        &signer,
+    )
+    .unwrap()
+}
+
+/// A log of `n` entries in a fresh directory, with the writer still open on it.
+fn log_with(name: &str, n: u64) -> (PathBuf, FsLog) {
+    let dir = scratch(name);
+    let mut log = FsLog::open(&dir, &origin_t()).unwrap();
+    log.append(&batch(0, n)).unwrap();
+    (dir, log)
+}
+
+fn refused_text(result: Result<(), StoreError>) -> String {
+    match result {
+        Err(StoreError::Inconsistent(why)) => why,
+        other => panic!("expected an Inconsistent refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn publish_signed_accepts_a_note_for_this_log_and_a_prefix_of_it() {
+    // The control for the three refusals below: a right note IS written, so "nothing written"
+    // there is the refusal and not a store that never writes.
+    let (dir, log) = log_with("pubsigned-ok", 8);
+    let root_at_5 = log.tree().root_at(5).unwrap();
+    let prefix = note_for(&origin_t(), 5, root_at_5);
+    log.publish_signed(&prefix).unwrap();
+    assert_eq!(
+        fs::read(dir.join("checkpoints/5")).unwrap(),
+        prefix.as_bytes()
+    );
+    assert_eq!(fs::read(dir.join("checkpoint")).unwrap(), prefix.as_bytes());
+    let head = log.head().unwrap().clone();
+    let full = note_for(&origin_t(), 8, head.root);
+    log.publish_signed(&full).unwrap();
+    assert_eq!(fs::read(dir.join("checkpoint")).unwrap(), full.as_bytes());
+    assert_eq!(log.signed_size(), 8);
+}
+
+#[test]
+fn publish_signed_refuses_a_note_of_another_origin_and_writes_nothing() {
+    let (dir, log) = log_with("pubsigned-origin", 8);
+    let before = files(&dir);
+    // Right size, right root: only the origin is wrong.
+    let head = log.head().unwrap().clone();
+    let other = origin("someone-else");
+    assert_ne!(other, origin_t());
+    let why = refused_text(log.publish_signed(&note_for(&other, head.size, head.root)));
+    assert!(why.contains("is not for this log"), "{why}");
+    assert_eq!(
+        files(&dir),
+        before,
+        "a refused note changed the log directory"
+    );
+    assert!(!dir.join("checkpoint").exists());
+    assert!(!dir.join("checkpoints/8").exists());
+    assert_eq!(log.signed_size(), 0);
+}
+
+#[test]
+fn publish_signed_refuses_a_note_above_the_head_and_writes_nothing() {
+    // A note for a log that is longer than this one (its size 9 is above our head 8). The
+    // refusal must come from the size test: the message names "is not for this log at size",
+    // not the root test's "does not match the log at that size".
+    let (dir, log) = log_with("pubsigned-size", 8);
+    let longer = scratch("pubsigned-size-longer");
+    let mut other = FsLog::open(&longer, &origin_t()).unwrap();
+    other.append(&batch(0, 9)).unwrap();
+    let root_9 = other.head().unwrap().root;
+    let before = files(&dir);
+    let why = refused_text(log.publish_signed(&note_for(&origin_t(), 9, root_9)));
+    assert!(why.contains("is not for this log at size 8"), "{why}");
+    assert_eq!(
+        files(&dir),
+        before,
+        "a refused note changed the log directory"
+    );
+    assert!(!dir.join("checkpoint").exists());
+    assert!(!dir.join("checkpoints/9").exists());
+    assert_eq!(log.signed_size(), 0);
+}
+
+#[test]
+fn publish_signed_refuses_a_root_that_is_not_the_logs_and_writes_nothing() {
+    let (dir, log) = log_with("pubsigned-root", 8);
+    let before = files(&dir);
+    // Right origin, a size within the head, the root of some other tree of that size.
+    let elsewhere = scratch("pubsigned-root-elsewhere");
+    let mut other = FsLog::open(&elsewhere, &origin_t()).unwrap();
+    other.append(&batch(100, 105)).unwrap();
+    let foreign_root = other.head().unwrap().root;
+    assert_ne!(foreign_root, log.tree().root_at(5).unwrap());
+    let why = refused_text(log.publish_signed(&note_for(&origin_t(), 5, foreign_root)));
+    assert!(why.contains("does not match the log at that size"), "{why}");
+    assert_eq!(
+        files(&dir),
+        before,
+        "a refused note changed the log directory"
+    );
+    assert!(!dir.join("checkpoint").exists());
+    assert!(!dir.join("checkpoints/5").exists());
+    assert_eq!(log.signed_size(), 0);
+}

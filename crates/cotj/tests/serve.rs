@@ -30,8 +30,11 @@ fn origin_line() -> String {
     origin("test")
 }
 
+/// A fresh directory named for the test AND this test process, so a daemon or a file left
+/// by an earlier run (another process id) can never be mistaken for this run's.
 fn scratch(name: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let dir =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{}-{}", name, std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
@@ -87,7 +90,18 @@ fn batch_line(records: &[Vec<u8>]) -> String {
 struct Serve {
     child: Child,
     rx: mpsc::Receiver<String>,
+    /// Every line taken off `rx` so far (by `wait_line`), in order; `finish` adds the rest.
+    seen: Vec<String>,
     socket: PathBuf,
+}
+
+impl Drop for Serve {
+    /// A failing assertion unwinds through here: the daemon must not outlive the test.
+    /// (After `finish` the child is already reaped; the errors are then of no interest.)
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 fn spawn_serve(args: &[String], extra_env: &[(&str, &str)]) -> Serve {
@@ -136,6 +150,7 @@ fn spawn_serve(args: &[String], extra_env: &[(&str, &str)]) -> Serve {
     Serve {
         child,
         rx,
+        seen: Vec::new(),
         socket: PathBuf::from(&args[pos + 1]),
     }
 }
@@ -161,9 +176,34 @@ impl Serve {
             .status();
     }
 
+    /// Wait until the child has printed a line containing `needle` (lines already seen
+    /// count); panics with everything seen if it does not within `within`.
+    fn wait_line(&mut self, needle: &str, within: Duration) {
+        let deadline = Instant::now() + within;
+        if self.seen.iter().any(|l| l.contains(needle)) {
+            return;
+        }
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.rx.recv_timeout(left.max(Duration::from_millis(1))) {
+                Ok(l) => {
+                    let hit = l.contains(needle);
+                    self.seen.push(l);
+                    if hit {
+                        return;
+                    }
+                }
+                Err(_) => panic!(
+                    "no line containing {needle:?} within {within:?}: {:?}",
+                    self.seen
+                ),
+            }
+        }
+    }
+
     fn finish(mut self) -> (Vec<String>, i32) {
         let status = self.child.wait().unwrap();
-        let mut lines = Vec::new();
+        let mut lines = std::mem::take(&mut self.seen);
         // Reader threads may lag the reap by a moment; drain for up to 2s.
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
@@ -210,6 +250,7 @@ READY = {ready:?}
 SEED_FILE = {seed_file:?}
 WRONG = {wrong_py}
 mode = open(MODE_FILE).read().strip() if os.path.exists(MODE_FILE) else "ok"
+open(MODE_FILE + ".calls", "a").write(mode + "\n")
 if mode == "hang":
     time.sleep(60); sys.exit(0)
 if mode == "sealed":
@@ -372,7 +413,11 @@ fn verifier() -> Verifier {
 }
 
 fn wait_checkpoint(store_dir: &Path) -> Vec<u8> {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    wait_checkpoint_within(store_dir, Duration::from_secs(20))
+}
+
+fn wait_checkpoint_within(store_dir: &Path, within: Duration) -> Vec<u8> {
+    let deadline = Instant::now() + within;
     loop {
         let store = DirStore::open(store_dir).unwrap();
         if let Ok(Some(bytes)) = store.get("checkpoint") {
@@ -611,6 +656,231 @@ fn wrong_key_signature_publishes_no_checkpoint() {
     assert_no_secrets(&lines);
 }
 
+/// Every output line that reports a refusal or an upload failure.
+fn failure_lines(lines: &[String]) -> Vec<&String> {
+    lines
+        .iter()
+        .filter(|l| l.contains("signer_refused") || l.contains("upload_error"))
+        .collect()
+}
+
+/// The discipline "one line per state change, not per attempt": the lines naming a refusal
+/// or an upload failure are exactly the state changes, however many attempts there were.
+fn assert_one_line_per_state_change(lines: &[String], state_changes: usize) {
+    let found = failure_lines(lines);
+    assert_eq!(
+        found.len(),
+        state_changes,
+        "expected {state_changes} failure line(s), one per state change: {lines:?}"
+    );
+}
+
+/// Wait until the signer program has been started at least `n` times (it appends a line to
+/// `<signdir>/mode.calls` per start), so a test counts attempts instead of sleeping for them.
+fn wait_signer_calls(signdir: &Path, n: usize, within: Duration) {
+    let deadline = Instant::now() + within;
+    loop {
+        let calls = fs::read_to_string(signdir.join("mode.calls")).map_or(0, |t| t.lines().count());
+        if calls >= n {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the signer was started {calls} time(s), wanted {n}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// The attempt count the final `stopping` line reports.
+fn stopping_attempts(lines: &[String]) -> u64 {
+    let line = lines
+        .iter()
+        .find(|l| l.contains("stopping\tsigner_attempts "))
+        .unwrap_or_else(|| panic!("no stopping line: {lines:?}"));
+    let rest = line.split("signer_attempts ").nth(1).unwrap();
+    rest.split_whitespace().next().unwrap().parse().unwrap()
+}
+
+#[test]
+#[should_panic(expected = "one per state change")]
+fn the_counting_helper_rejects_a_line_per_attempt() {
+    // What a mutant that prints `signer_refused` on EVERY attempt would output over three
+    // refused intervals: one state-change line plus one line per attempt.
+    let mutant: Vec<String> = [
+        "OUT:signer_refused\tsigner refused (exit 1)",
+        "OUT:signer_state_change\trefused attempts 1\tsigner_refused: signer refused (exit 1)",
+        "OUT:signer_refused\tsigner refused (exit 1)",
+        "OUT:signer_refused\tsigner refused (exit 1)",
+    ]
+    .iter()
+    .map(|l| l.to_string())
+    .collect();
+    assert_one_line_per_state_change(&mutant, 1);
+}
+
+#[test]
+fn a_refusing_signer_prints_one_line_over_three_intervals_not_one_per_attempt() {
+    let base = scratch("serve-refused-once");
+    let signdir = base.join("signer");
+    fs::create_dir_all(&signdir).unwrap();
+    let seed = base.join("seed");
+    write_0600(&seed, &fixture_seed());
+    let prog = pure_python_ed25519_signer(&signdir, &seed, false);
+    fs::write(signdir.join("mode"), "sealed").unwrap();
+    let spec = program_invocation(&prog);
+    let store_dir = base.join("store");
+    let vkey_file = base.join("vkey");
+    write_0600(&vkey_file, fixture_signer().vkey().as_bytes());
+    let args = serve_args(
+        &base,
+        &spec,
+        &["--vkey", &format!("@{}", vkey_file.display())],
+        Some(&store_dir),
+    );
+    let socket = PathBuf::from(&args[args.iter().position(|a| a == "--socket").unwrap() + 1]);
+    let mut srv = spawn_serve(&args, &[]);
+    srv.wait_for_socket();
+    let ans = append_once(&socket, &[verdict("svc.a", 1, "first")]);
+    assert_eq!(ans["results"][0]["status"], "appended");
+    srv.wait_line("signer_state_change\trefused", Duration::from_secs(20));
+    // Three more sealed intervals: the signer is asked three more times and refuses.
+    wait_signer_calls(&signdir, 4, Duration::from_secs(60));
+    srv.kill("-TERM");
+    let (lines, code) = srv.finish();
+    assert_eq!(code, 0);
+    assert!(
+        stopping_attempts(&lines) >= 4,
+        "the signer was asked at least once per interval: {lines:?}"
+    );
+    assert_one_line_per_state_change(&lines, 1);
+    let change = failure_lines(&lines)[0];
+    assert!(
+        change.contains("signer_state_change\trefused") && change.contains("exit 1"),
+        "the single line is the state change and carries the reason: {change}"
+    );
+    assert_no_secrets(&lines);
+}
+
+#[test]
+fn a_different_refusal_is_a_new_line_and_the_same_one_is_not() {
+    let base = scratch("serve-refusal-changes");
+    let signdir = base.join("signer");
+    fs::create_dir_all(&signdir).unwrap();
+    let seed = base.join("seed");
+    write_0600(&seed, &fixture_seed());
+    let prog = pure_python_ed25519_signer(&signdir, &seed, false);
+    fs::write(signdir.join("mode"), "sealed").unwrap();
+    let spec = program_invocation(&prog);
+    let vkey_file = base.join("vkey");
+    write_0600(&vkey_file, fixture_signer().vkey().as_bytes());
+    let args = serve_args(
+        &base,
+        &spec,
+        &["--vkey", &format!("@{}", vkey_file.display())],
+        None,
+    );
+    let socket = PathBuf::from(&args[args.iter().position(|a| a == "--socket").unwrap() + 1]);
+    let mut srv = spawn_serve(&args, &[]);
+    srv.wait_for_socket();
+    append_once(&socket, &[verdict("svc.a", 1, "first")]);
+    srv.wait_line("exit 1", Duration::from_secs(20));
+    // Two more identical refusals: no new line for them.
+    wait_signer_calls(&signdir, 3, Duration::from_secs(60));
+    fs::write(signdir.join("mode"), "wrongkey").unwrap();
+    srv.wait_line("does not verify", Duration::from_secs(20));
+    // Two more identical refusals of the new kind: still no new line.
+    wait_signer_calls(&signdir, 7, Duration::from_secs(60));
+    srv.kill("-TERM");
+    let (lines, code) = srv.finish();
+    assert_eq!(code, 0);
+    assert_one_line_per_state_change(&lines, 2);
+    assert!(
+        failure_lines(&lines)
+            .iter()
+            .all(|l| l.contains("signer_state_change\trefused")),
+        "{lines:?}"
+    );
+}
+
+/// `args` without the `--signer <spec>` pair.
+fn without_signer(args: &[String]) -> Vec<String> {
+    let pos = args.iter().position(|a| a == "--signer").unwrap();
+    let mut out = args.to_vec();
+    out.drain(pos..pos + 2);
+    out
+}
+
+#[test]
+fn a_store_without_a_signer_uploads_what_the_log_already_holds() {
+    // Run 1 signs (no store). Run 2 has a store and a --vkey but no signer: it must say so
+    // once and still upload the checkpoint the first run left.
+    let base = scratch("serve-store-without-signer");
+    let seed = base.join("seed");
+    write_0600(&seed, &fixture_seed());
+    let args1 = serve_args(
+        &base,
+        &format!("fixture:{}", seed.display()),
+        &["--allow-fixture-signer"],
+        None,
+    );
+    let socket1 = PathBuf::from(&args1[args1.iter().position(|a| a == "--socket").unwrap() + 1]);
+    let mut srv1 = spawn_serve(&args1, &[]);
+    srv1.wait_for_socket();
+    append_once(
+        &socket1,
+        &[verdict("svc.a", 1, "first"), verdict("svc.a", 2, "first")],
+    );
+    wait_signed_size(&base.join("log"), 2);
+    srv1.kill("-TERM");
+    let (_l, code) = srv1.finish();
+    assert_eq!(code, 0);
+
+    let store_dir = base.join("store");
+    let args2 = without_signer(&serve_args(
+        &base,
+        "unused",
+        &["--vkey", &fixture_signer().vkey()],
+        Some(&store_dir),
+    ));
+    let mut srv2 = spawn_serve(&args2, &[]);
+    srv2.wait_for_socket();
+    let _note = wait_checkpoint(&store_dir);
+    assert_store_holds(&store_dir, 2);
+    srv2.kill("-TERM");
+    let (lines, code) = srv2.finish();
+    assert_eq!(code, 0);
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|l| l.contains("store_without_signer\tno checkpoint will be signed; uploading what the log already holds"))
+            .count(),
+        1,
+        "{lines:?}"
+    );
+    assert!(
+        lines.iter().any(|l| l.contains("signer_state\tnone")),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn a_store_with_neither_signer_nor_vkey_says_nothing_can_be_uploaded() {
+    let base = scratch("serve-store-no-key");
+    let store_dir = base.join("store");
+    let args = without_signer(&serve_args(&base, "unused", &[], Some(&store_dir)));
+    let mut srv = spawn_serve(&args, &[]);
+    srv.wait_for_socket();
+    srv.wait_line("store_without_signer", Duration::from_secs(20));
+    srv.kill("-TERM");
+    let (lines, code) = srv.finish();
+    assert_eq!(code, 0);
+    assert!(
+        lines.iter().any(|l| l.contains("nothing can be uploaded")),
+        "{lines:?}"
+    );
+}
+
 #[test]
 fn command_signer_that_works_signs_and_uploads() {
     let base = scratch("serve-cmdok");
@@ -810,24 +1080,134 @@ fn kill_after_batch_before_checkpoint_restart_finishes() {
     );
 }
 
+/// Make the dir store unavailable the way an outage looks to the process: the directory it
+/// opened at start is replaced by a plain file, so every read and write below it fails.
+/// The socket appears before the process opens its store, so wait for the directory first
+/// (a file written too early would make the process's own open of the store fail).
+fn take_store_down(store_dir: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !store_dir.is_dir() {
+        assert!(
+            Instant::now() < deadline,
+            "the process never opened its store {}",
+            store_dir.display()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    fs::remove_dir_all(store_dir).unwrap();
+    fs::write(store_dir, b"the store is down").unwrap();
+}
+
+/// The store comes back: the file is gone (the directory is created again by the first
+/// write, or by `DirStore::open` at a restart).
+fn bring_store_back(store_dir: &Path) {
+    fs::remove_file(store_dir).unwrap();
+}
+
+/// Read the store back through a verifier: the checkpoint, every tile and (with
+/// `check_records`) every record must be there and consistent, at exactly `size`.
+fn assert_store_holds(store_dir: &Path, size: u64) {
+    let report = verify_dir_store(store_dir, &verifier());
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert_eq!(report.size, Some(size), "the store does not hold the log");
+}
+
+/// Start `cotj serve` with the fixture signer and a dir store (interval 1 s), wait for its
+/// socket, then take the store down. Returns the process, its socket and the log directory.
+fn serve_with_store_down(base: &Path, store_dir: &Path) -> (Serve, PathBuf, PathBuf) {
+    let seed = base.join("seed");
+    write_0600(&seed, &fixture_seed());
+    let args = serve_args(
+        base,
+        &format!("fixture:{}", seed.display()),
+        &["--allow-fixture-signer"],
+        Some(store_dir),
+    );
+    let socket = PathBuf::from(&args[args.iter().position(|a| a == "--socket").unwrap() + 1]);
+    let srv = spawn_serve(&args, &[]);
+    srv.wait_for_socket();
+    take_store_down(store_dir);
+    (srv, socket, base.join("log"))
+}
+
 #[test]
 fn kill_after_checkpoint_before_upload_restart_uploads() {
-    // Point: signed checkpoint exists locally; killed before/without the upload reaching
-    // the store. Expected: restart uploads the growth; verify consistent.
-    kill_restart_case(
-        "kill-after-checkpoint",
-        &|socket, log_dir| {
-            let ans = append_once(socket, &[verdict("svc.a", 1, "first")]);
-            assert_eq!(ans["tree_size"], 1);
-            wait_signed_size(log_dir, 1);
-        },
-        &|log_dir, store_dir| {
-            assert!(log_dir.join("checkpoint").exists());
-            // The store may or may not hold it yet (kill raced the upload); either way
-            // the restart must converge — asserted by the harness after restart.
-            let _ = store_dir;
-        },
+    // Point: the checkpoint is signed and durable locally, the upload failed (the store was
+    // down), the process is killed. Expected: the restart uploads the log with NO new record
+    // to trigger it. The store is read back through the verifier, not just "no error".
+    let base = scratch("kill-after-checkpoint");
+    let store_dir = base.join("store");
+    let (mut srv, socket, log_dir) = serve_with_store_down(&base, &store_dir);
+    let ans = append_once(&socket, &[verdict("svc.a", 1, "first")]);
+    assert_eq!(ans["tree_size"], 1);
+    wait_signed_size(&log_dir, 1);
+    assert!(log_dir.join("checkpoint").exists());
+    srv.wait_line("upload_error", Duration::from_secs(20));
+    srv.kill("-KILL");
+    let _ = srv.finish();
+    // Nothing reached the store: it is still the file.
+    assert!(store_dir.is_file(), "the store was supposed to be down");
+
+    bring_store_back(&store_dir);
+    let mut args2 = serve_args(
+        &base,
+        &format!("fixture:{}", base.join("seed").display()),
+        &["--allow-fixture-signer"],
+        Some(&store_dir),
     );
+    let pos = args2.iter().position(|a| a == "--socket").unwrap();
+    args2[pos + 1] = sock_scratch("kill-after-checkpoint-restart")
+        .join("s")
+        .to_string_lossy()
+        .into_owned();
+    let mut srv2 = spawn_serve(&args2, &[]);
+    srv2.wait_for_socket();
+    // No record is appended: only the restart's own pass can fill the store.
+    let _note = wait_checkpoint(&store_dir);
+    assert_store_holds(&store_dir, 1);
+    srv2.kill("-TERM");
+    let (lines, code) = srv2.finish();
+    assert_eq!(code, 0);
+    assert!(
+        !lines.iter().any(|l| l.contains("upload_error")),
+        "{lines:?}"
+    );
+    assert_no_secrets(&lines);
+}
+
+#[test]
+fn store_comes_back_while_the_same_process_runs_and_it_fills_without_a_new_record() {
+    // Point: the same outage, but the process is not killed. Expected: the pending upload is
+    // retried on a later interval and the store fills although no record arrives; the
+    // failure is reported once (not per interval), the recovery once.
+    let base = scratch("store-back-same-process");
+    let store_dir = base.join("store");
+    let (mut srv, socket, log_dir) = serve_with_store_down(&base, &store_dir);
+    let ans = append_once(
+        &socket,
+        &[verdict("svc.a", 1, "first"), verdict("svc.a", 2, "first")],
+    );
+    assert_eq!(ans["tree_size"], 2);
+    wait_signed_size(&log_dir, 2);
+    srv.wait_line("upload_error", Duration::from_secs(20));
+    // Stay down for three more intervals: still one line.
+    std::thread::sleep(Duration::from_millis(3300));
+    assert!(store_dir.is_file());
+    bring_store_back(&store_dir);
+    let _note = wait_checkpoint_within(&store_dir, Duration::from_secs(15));
+    assert_store_holds(&store_dir, 2);
+    srv.wait_line("upload_recovered", Duration::from_secs(15));
+    srv.kill("-TERM");
+    let (lines, code) = srv.finish();
+    assert_eq!(code, 0);
+    let errors = lines.iter().filter(|l| l.contains("upload_error")).count();
+    assert_eq!(errors, 1, "one upload_error per state change: {lines:?}");
+    let recovered = lines
+        .iter()
+        .filter(|l| l.contains("upload_recovered"))
+        .count();
+    assert_eq!(recovered, 1, "{lines:?}");
+    assert_no_secrets(&lines);
 }
 
 #[test]

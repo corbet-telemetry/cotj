@@ -2,13 +2,18 @@
 //! their arguments and environment (the style of `verify::cli`).
 //!
 //! * `serve` is ONE process: the bounded intake socket, and a loop every `--interval`
-//!   (default 60 s, the cut's cadence) that signs the newest durable head when it is newer
-//!   than the last signed one, then uploads the growth. Records are acknowledged against
-//!   the LOCAL durable UNSIGNED head and never wait for the signer; a signer that refuses
-//!   (exit non-zero, timeout, bad answer, wrong key) publishes nothing, the intake goes
-//!   on, the loop retries next interval, and the process prints a counter line and ONE
-//!   line per change of signer state, not per attempt. Restart reads the last durable
-//!   head, signed or not. SIGTERM stops accepting, finishes the batch in hand and exits 0.
+//!   (default 60 s, the cut's cadence). Each cycle (a) signs the newest durable head when it
+//!   is newer than the last signed one, and (b) runs one upload pass whenever the store may
+//!   be behind: at start (a restart finishes what a stopped process left), after every
+//!   published checkpoint, and again every interval until a pass succeeds. Records are
+//!   acknowledged against the LOCAL durable UNSIGNED head and never wait for the signer or
+//!   the store; a signer that refuses (exit non-zero, timeout, bad answer, wrong key)
+//!   publishes nothing, a store that is down leaves the upload pending, the intake goes on,
+//!   and the next interval retries. The process prints ONE line per change of signer state
+//!   (carrying the reason; a different reason is a new line) and ONE per change of upload
+//!   state (`upload_error` with the reason, `upload_recovered`), never one per attempt.
+//!   Restart reads the last durable head, signed or not. SIGTERM stops accepting, finishes
+//!   the batch in hand and exits 0.
 //! * `upload` is one pass and exit: 0 when the store holds what the log holds, 1 on an
 //!   error a retry would not cure, 3 on an error the next pass should retry.
 //!
@@ -28,7 +33,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use store::FsLog;
-use upload::{DirStore, ObjectStore, S3Config, S3Store, UploadError, Uploader};
+use upload::{DirStore, ObjectStore, S3Config, S3Store, UploadError, Uploaded, Uploader};
 
 pub const SERVE_USAGE: &str = "usage: cotj serve --dir <log dir> --socket <path> --origin <origin> --env <environment> [--signer <spec>] [--vkey <vkey|@file>] [--interval <seconds>] [--retry-window <seconds>] [--allow-fixture-signer] [--s3 <endpoint> --bucket <bucket> [--prefix <p>] [--region <r>] | --store dir:<directory> --allow-dir-store]";
 pub const UPLOAD_USAGE: &str = "usage: cotj upload --dir <log dir> --origin <origin> --vkey <vkey|@file> (--s3 <endpoint> --bucket <bucket> [--prefix <p>] [--region <r>] | --store dir:<directory> --allow-dir-store)";
@@ -311,6 +316,40 @@ fn strip_dir_store(v: &str) -> Result<PathBuf, String> {
         .ok_or_else(|| format!("--store {v:?}: expected dir:<directory>"))
 }
 
+/// The off-machine store a serve process uploads to.
+enum Store {
+    S3(S3Store),
+    Dir(DirStore),
+}
+
+impl Store {
+    /// One upload pass of the log in `cfg.dir` to this store.
+    fn upload_pass(&self, cfg: &ServeArgs, verifier: &Verifier) -> Result<Uploaded, UploadError> {
+        match self {
+            Store::S3(st) => upload_pass(st, &cfg.dir, &cfg.origin, verifier),
+            Store::Dir(st) => upload_pass(st, &cfg.dir, &cfg.origin, verifier),
+        }
+    }
+}
+
+/// One upload pass over any store: the growth between the store's signed size and the log's,
+/// tiles before checkpoints. A store that already holds the log does zero PUTs.
+fn upload_pass<S: ObjectStore>(
+    store: &S,
+    dir: &Path,
+    origin: &str,
+    verifier: &Verifier,
+) -> Result<Uploaded, UploadError> {
+    Uploader {
+        store,
+        dir: dir.to_path_buf(),
+        verifier: verifier.clone(),
+        origin: origin.to_string(),
+        retry: Default::default(),
+    }
+    .upload()
+}
+
 /// `cotj serve ...`: runs until SIGTERM/SIGINT (exit 0). Usage/startup errors exit 2.
 pub fn run_serve(
     args: &[String],
@@ -433,10 +472,6 @@ fn run_serve_inner(
     let _ = out.flush();
 
     // Off-machine store, if asked for.
-    enum Store {
-        S3(S3Store),
-        Dir(DirStore),
-    }
     let store: Option<Store> = if let Some(dir) = &cfg.dir_store {
         match DirStore::open(dir) {
             Ok(s) => Some(Store::Dir(s)),
@@ -466,6 +501,23 @@ fn run_serve_inner(
     } else {
         None
     };
+    // An upload pass needs the log's key to read both checkpoints; a store with no signer
+    // gets it from `--vkey` only. Without either there is nothing it can check, so say so
+    // once instead of staying silent.
+    if store.is_some() && signer.is_none() {
+        if upload_verifier.is_some() {
+            let _ = writeln!(
+                out,
+                "store_without_signer\tno checkpoint will be signed; uploading what the log already holds"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "store_without_signer\tno checkpoint will be signed and there is no --vkey: nothing can be uploaded"
+            );
+        }
+        let _ = out.flush();
+    }
 
     let terminate = terminate_flag();
     install_signal_handlers(&terminate);
@@ -477,104 +529,110 @@ fn run_serve_inner(
         SignerState::Healthy
     };
     let mut attempts: u64 = 0;
+    // The reason of the refusal last reported, so a line is printed when the state changes
+    // and again only when the reason does (a different refusal is worth seeing).
+    let mut refusal_reported: Option<String> = None;
+    // Whether the store may be behind the log's newest signed checkpoint. True at start
+    // (a restart finishes what a stopped process left), true after every publish, false
+    // only after an upload pass returned Ok. A failed pass leaves it set, so the next
+    // interval retries; no other bound or sleep.
+    let mut upload_pending = store.is_some();
+    // The reason of the upload failure last reported (None = the last pass was fine).
+    let mut upload_failure: Option<String> = None;
 
     // One cycle: snapshot (head, signed) under the lock; sign+verify outside it;
-    // publish under the lock; upload outside it. The intake is never held across the
-    // signer, so a sealed or hung signer cannot stop acknowledgements.
+    // publish under the lock; then, whenever the store may be behind, one upload pass
+    // outside it. The intake is never held across the signer or the store, so a sealed or
+    // hung signer, or a store that is down, cannot stop acknowledgements.
     macro_rules! cycle {
         () => {{
             let snapshot = {
                 let g = lock(&shared);
-                g.log()
-                    .head()
-                    .map(|h| (h.size, h.root, g.log().signed_size()))
+                (
+                    g.log().head().map(|h| (h.size, h.root)),
+                    g.log().signed_size(),
+                )
             };
-            if let Some((head_size, head_root, signed)) = snapshot {
+            if let (Some((head_size, head_root)), signed) = (snapshot.0, snapshot.1) {
                 if head_size > signed {
-                    match &signer {
-                        None => {}
-                        Some(s) => {
-                            attempts += 1;
-                            let cp = Checkpoint {
-                                origin: cfg.origin.clone(),
-                                size: head_size,
-                                root: head_root,
-                            };
-                            let outcome = match sign_snapshot(&cp, s, upload_verifier.as_ref()) {
-                                Ok(note) => {
-                                    let published = {
-                                        let g = lock(&shared);
-                                        g.log().publish_signed(&note)
-                                    };
-                                    match published {
-                                        Ok(()) => {
-                                            match &store {
-                                                Some(Store::S3(st)) => {
-                                                    if let Some(v) = &upload_verifier {
-                                                        let up = Uploader {
-                                                            store: st,
-                                                            dir: cfg.dir.clone(),
-                                                            verifier: v.clone(),
-                                                            origin: cfg.origin.clone(),
-                                                            retry: Default::default(),
-                                                        };
-                                                        match up.upload() {
-                                                            Ok(u) => {
-                                                                let _ = writeln!(out, "uploaded\told {} new {} puts {}", u.old, u.new, u.puts);
-                                                            }
-                                                            Err(e) => {
-                                                                let _ = writeln!(out, "upload_error\t{e}");
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                                Some(Store::Dir(st)) => {
-                                                    if let Some(v) = &upload_verifier {
-                                                        let up = Uploader {
-                                                            store: st,
-                                                            dir: cfg.dir.clone(),
-                                                            verifier: v.clone(),
-                                                            origin: cfg.origin.clone(),
-                                                            retry: Default::default(),
-                                                        };
-                                                        match up.upload() {
-                                                            Ok(u) => {
-                                                                let _ = writeln!(out, "uploaded\told {} new {} puts {}", u.old, u.new, u.puts);
-                                                            }
-                                                            Err(e) => {
-                                                                let _ = writeln!(out, "upload_error\t{e}");
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                                None => {}
-                                            }
-                                            SignerState::Healthy
-                                        }
-                                        Err(e) => {
-                                            let _ = writeln!(out, "signer_refused\tpublish: {e}");
-                                            SignerState::Refused
-                                        }
+                    if let Some(s) = &signer {
+                        attempts += 1;
+                        let cp = Checkpoint {
+                            origin: cfg.origin.clone(),
+                            size: head_size,
+                            root: head_root,
+                        };
+                        let outcome = match sign_snapshot(&cp, s, upload_verifier.as_ref()) {
+                            Ok(note) => {
+                                let published = {
+                                    let g = lock(&shared);
+                                    g.log().publish_signed(&note)
+                                };
+                                match published {
+                                    Ok(()) => {
+                                        upload_pending = true;
+                                        Ok(())
                                     }
+                                    Err(e) => Err(format!("publish: {e}")),
                                 }
-                                Err(e) => {
-                                    let _ = writeln!(out, "signer_refused\t{e}");
-                                    SignerState::Refused
-                                }
-                            };
-                            if outcome != state {
-                                state = outcome;
+                            }
+                            Err(e) => Err(e),
+                        };
+                        let (now, reason) = match outcome {
+                            Ok(()) => (SignerState::Healthy, None),
+                            Err(e) => (SignerState::Refused, Some(e)),
+                        };
+                        if now != state || reason != refusal_reported {
+                            state = now;
+                            refusal_reported = reason.clone();
+                            let _ = write!(
+                                out,
+                                "signer_state_change\t{} attempts {}",
+                                state_word(state),
+                                attempts
+                            );
+                            if let Some(r) = &reason {
+                                let _ = write!(out, "\tsigner_refused: {r}");
+                            }
+                            let _ = writeln!(out);
+                            let _ = writeln!(
+                                out,
+                                "signer_attempts\t{attempts} state {}",
+                                state_word(state)
+                            );
+                            let _ = out.flush();
+                        }
+                    }
+                }
+            }
+            // The upload pass needs a signed checkpoint on disk (the one the signer, or an
+            // earlier run, published) and the log's key to read it back.
+            if upload_pending && lock(&shared).log().signed_size() > 0 {
+                if let (Some(st), Some(v)) = (&store, &upload_verifier) {
+                    match st.upload_pass(cfg, v) {
+                        Ok(u) => {
+                            upload_pending = false;
+                            let _ = writeln!(
+                                out,
+                                "uploaded\told {} new {} puts {}",
+                                u.old, u.new, u.puts
+                            );
+                            if upload_failure.take().is_some() {
                                 let _ = writeln!(
                                     out,
-                                    "signer_state_change\t{} attempts {}",
-                                    state_word(state),
-                                    attempts
+                                    "upload_recovered\tthe store holds what the log holds"
                                 );
-                                let _ = writeln!(out, "signer_attempts\t{attempts} state {}", state_word(state));
-                                let _ = out.flush();
+                            }
+                        }
+                        Err(e) => {
+                            let reason = e.to_string();
+                            if upload_failure.as_deref() != Some(reason.as_str()) {
+                                let _ = writeln!(out, "upload_error\t{reason}");
+                                upload_failure = Some(reason);
                             }
                         }
                     }
+                    let _ = out.flush();
                 }
             }
         }};
@@ -726,14 +784,7 @@ pub fn run_upload<S: ObjectStore>(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> u8 {
-    let up = Uploader {
-        store,
-        dir: cfg.dir.clone(),
-        verifier,
-        origin: cfg.origin.clone(),
-        retry: Default::default(),
-    };
-    match up.upload() {
+    match upload_pass(store, &cfg.dir, &cfg.origin, &verifier) {
         Ok(u) => {
             let _ = writeln!(out, "uploaded\told {} new {} puts {}", u.old, u.new, u.puts);
             0

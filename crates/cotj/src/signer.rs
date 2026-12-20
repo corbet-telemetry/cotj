@@ -50,6 +50,8 @@ impl SignerSpec {
     }
 }
 
+/// `SignerSpec` as a [`NoteSigner`]. The serve loop only uses the fallible
+/// [`NoteSigner::try_sign`]; see [`NoteSigner::sign`] below for what the infallible half returns.
 impl NoteSigner for SignerSpec {
     fn name(&self) -> &str {
         self.name()
@@ -62,10 +64,12 @@ impl NoteSigner for SignerSpec {
         }
     }
 
+    /// The trait's infallible half. A refusal comes back as 64 ZERO bytes, which is not a
+    /// signature: no caller may publish what this returns. `cotj serve` never calls it; it
+    /// signs through [`SignerSpec::try_sign`] (via `sign_checkpoint`, which uses the
+    /// fallible half), so a refusal there publishes nothing. It exists only because
+    /// [`NoteSigner`] requires it.
     fn sign(&self, text: &[u8]) -> [u8; 64] {
-        // The publishing path uses try_sign; this is only the trait's infallible half, for
-        // signers that cannot refuse. A command signer that refuses here has already been
-        // asked through try_sign by the caller that publishes.
         self.try_sign(text).unwrap_or([0; 64])
     }
 
@@ -159,4 +163,119 @@ pub fn fixture_from_seed_file(path: &Path, name: &str) -> Result<Ed25519Signer, 
         .try_into()
         .map_err(|_| format!("{}: a fixture seed is exactly 32 bytes", path.display()))?;
     Ed25519Signer::from_seed(name, seed).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+
+    /// The one signer program every case runs: it prints the file `answer` that sits next to
+    /// the path it was started by. Each case starts it through its own symlink, so each case
+    /// owns its `answer` and the cases can run in parallel. The program is written once
+    /// (before any case starts it), so no case executes a file another thread still has open
+    /// for writing.
+    fn shared_program() -> &'static Path {
+        static PROGRAM: OnceLock<PathBuf> = OnceLock::new();
+        PROGRAM.get_or_init(|| {
+            let dir = std::env::temp_dir().join(format!("cotj-signer-unit-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let program = dir.join("answer-printer");
+            std::fs::write(
+                &program,
+                "#!/bin/sh\nexec cat \"$(dirname \"$0\")/answer\"\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+            program
+        })
+    }
+
+    /// A signer program that answers exactly `answer` and exits 0, and the directory it lives in.
+    fn answering(name: &str, answer: &[u8]) -> String {
+        let dir =
+            std::env::temp_dir().join(format!("cotj-signer-unit-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("answer"), answer).unwrap();
+        let link = dir.join("signer");
+        std::os::unix::fs::symlink(shared_program(), &link).unwrap();
+        link.to_string_lossy().into_owned()
+    }
+
+    fn real_signature(text: &[u8]) -> [u8; 64] {
+        Ed25519Signer::from_seed("test", [7; 32])
+            .unwrap()
+            .try_sign(text)
+            .unwrap()
+    }
+
+    const BODY: &[u8] = b"origin\n1\nAAAA\n";
+    const LONG: Duration = Duration::from_secs(30);
+
+    #[test]
+    fn an_answer_of_exactly_64_bytes_is_the_signature() {
+        let sig = real_signature(BODY);
+        let program = answering("exact64", &sig);
+        assert_eq!(run_command(&program, BODY, LONG), Ok(sig));
+    }
+
+    #[test]
+    fn an_empty_answer_is_a_bad_answer() {
+        let program = answering("empty", b"");
+        assert_eq!(
+            run_command(&program, BODY, LONG),
+            Err(SignRefused::BadAnswer)
+        );
+    }
+
+    #[test]
+    fn a_63_byte_answer_is_a_bad_answer() {
+        let program = answering("short63", &real_signature(BODY)[..63]);
+        assert_eq!(
+            run_command(&program, BODY, LONG),
+            Err(SignRefused::BadAnswer)
+        );
+    }
+
+    #[test]
+    fn a_65_byte_answer_is_a_bad_answer_not_a_truncated_signature() {
+        let mut answer = real_signature(BODY).to_vec();
+        answer.push(0x41);
+        let program = answering("long65", &answer);
+        assert_eq!(
+            run_command(&program, BODY, LONG),
+            Err(SignRefused::BadAnswer)
+        );
+    }
+
+    #[test]
+    fn a_signature_followed_by_a_newline_is_a_bad_answer() {
+        let mut answer = real_signature(BODY).to_vec();
+        answer.push(b'\n');
+        let program = answering("sig-newline", &answer);
+        assert_eq!(
+            run_command(&program, BODY, LONG),
+            Err(SignRefused::BadAnswer)
+        );
+    }
+
+    #[test]
+    fn a_bad_answer_publishes_nothing_through_the_signer_spec() {
+        // The same bound, one layer up: the spec's fallible half refuses, so
+        // `sign_checkpoint` has no note to hand to the store.
+        let program = answering("spec-bad", &[0u8; 63]);
+        let spec = SignerSpec::Command {
+            program,
+            name: "test".into(),
+            public_key: [0; 32],
+        };
+        assert_eq!(spec.try_sign(BODY), Err(SignRefused::BadAnswer));
+        // The infallible half is documented as returning zeros on a refusal.
+        assert_eq!(NoteSigner::sign(&spec, BODY), [0u8; 64]);
+    }
 }
