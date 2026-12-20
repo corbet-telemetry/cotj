@@ -23,7 +23,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -76,6 +76,26 @@ impl Refusals {
     }
 }
 
+/// Observables of the worker threads, read through [`Server::live_workers`] and
+/// [`Server::tracked_handles`]. They change no behaviour: the accept loop and the workers only
+/// publish into them.
+#[derive(Clone)]
+struct Workers {
+    /// Workers started and not yet exited (a worker leaves this count as its last act).
+    live: Arc<AtomicUsize>,
+    /// The length of the accept loop's handle list, as of its last accept.
+    handles: Arc<AtomicUsize>,
+}
+
+/// Counts a worker out of [`Workers::live`] when it ends, however it ends.
+struct LiveGuard(Arc<AtomicUsize>);
+
+impl Drop for LiveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// A running intake.
 pub struct Server {
     path: PathBuf,
@@ -85,6 +105,7 @@ pub struct Server {
     ticker: JoinHandle<()>,
     tick_failures: Arc<AtomicU64>,
     refusals: Refusals,
+    workers: Workers,
 }
 
 impl Server {
@@ -120,11 +141,21 @@ impl Server {
         let stop = Arc::new(AtomicBool::new(false));
         let intake = Arc::new(Mutex::new(intake));
         let refusals = Refusals::new();
+        let workers = Workers {
+            live: Arc::new(AtomicUsize::new(0)),
+            handles: Arc::new(AtomicUsize::new(0)),
+        };
 
         let accept = {
-            let (stop, intake, refusals) =
-                (stop.clone(), intake.clone(), refusals.clone_counters());
-            thread::spawn(move || accept_loop(listener, stop, intake, clock, limits, refusals))
+            let (stop, intake, refusals, workers) = (
+                stop.clone(),
+                intake.clone(),
+                refusals.clone_counters(),
+                workers.clone(),
+            );
+            thread::spawn(move || {
+                accept_loop(listener, stop, intake, clock, limits, refusals, workers)
+            })
         };
         let tick_failures = Arc::new(AtomicU64::new(0));
         let ticker = {
@@ -151,6 +182,7 @@ impl Server {
             ticker,
             tick_failures,
             refusals,
+            workers,
         })
     }
 
@@ -172,6 +204,19 @@ impl Server {
     /// Connections refused because the connection bound was reached.
     pub fn refused_connections(&self) -> u64 {
         self.refusals.connections.load(Ordering::SeqCst)
+    }
+
+    /// Connection workers that have started and not yet exited. A worker ends once its peer has
+    /// closed (or a bound closed it); it is *reaped* from the handle list at the next accept.
+    pub fn live_workers(&self) -> usize {
+        self.workers.live.load(Ordering::SeqCst)
+    }
+
+    /// The length of the accept loop's handle list as of its last accept, the new connection
+    /// included: finished workers are joined and dropped from it on every accept, so it never
+    /// exceeds the connection bound.
+    pub fn tracked_handles(&self) -> usize {
+        self.workers.handles.load(Ordering::SeqCst)
     }
 
     /// Stop serving, close every connection, remove the socket and give the intake back (its log
@@ -198,6 +243,7 @@ fn accept_loop(
     clock: Clock,
     limits: Limits,
     refusals: Refusals,
+    workers: Workers,
 ) {
     // Live workers, bounded by `limits.max_connections`. On every accept the finished ones
     // are joined and dropped first, so this structure never holds more than the bound and no
@@ -218,6 +264,7 @@ fn accept_loop(
                 i += 1;
             }
         }
+        workers.handles.store(connections.len(), Ordering::SeqCst);
         let Ok(stream) = stream else { continue };
         if connections.len() >= limits.max_connections {
             refusals.connections.fetch_add(1, Ordering::SeqCst);
@@ -233,7 +280,16 @@ fn accept_loop(
         };
         let intake = intake.clone();
         let worker_refusals = refusals.clone_counters();
+        // Counted in before the thread exists and out by its guard, so the count never reads
+        // zero while a worker is about to run; the handle count is published before the peer
+        // can have an answer.
+        workers.live.fetch_add(1, Ordering::SeqCst);
+        workers
+            .handles
+            .store(connections.len() + 1, Ordering::SeqCst);
+        let live = LiveGuard(workers.live.clone());
         let worker = thread::spawn(move || {
+            let _live = live;
             serve(
                 stream,
                 worker_handle,

@@ -801,6 +801,153 @@ fn bad_requests_get_an_error_line_and_the_connection_goes_on() {
     server.stop();
 }
 
+// ---- J8r3: the request is the whole line ----
+
+#[test]
+fn bytes_after_the_request_object_are_refused_and_nothing_is_appended() {
+    // `{valid} x` and two requests glued on one line (`{valid}{valid}`) are as malformed as they
+    // were before the hand-written parse: the same refusal, nothing appended (not even the
+    // first of two), and the connection goes on.
+    let dir = sock_scratch("sock-trailing");
+    let server = Server::start(&sock(&dir), open(&dir, at(0)), Duration::from_secs(3600)).unwrap();
+    let mut client = Client::connect(&sock(&dir));
+    let one = request_line(&[svc(1)]);
+    let two = request_line(&[svc(2)]);
+    for line in [
+        format!("{one} x"),
+        format!("{one}{one}"),
+        format!("{one}{two}"),
+        format!("{one} {two}"),
+        format!("{one}}}"),
+        format!("{one},"),
+    ] {
+        let answer = client.line(&line);
+        let error = answer["error"].as_str().unwrap_or_default();
+        assert!(
+            error.starts_with("not an append request: trailing characters"),
+            "{line}: {answer}"
+        );
+        assert!(answer.get("results").is_none(), "{line}: {answer}");
+    }
+    // Nothing was appended, and the same connection serves the next request.
+    let answer = client.append(&[svc(1)]);
+    assert_eq!(answer["results"][0]["status"], "appended", "{answer}");
+    assert_eq!(answer["tree_size"], 1, "{answer}");
+    drop(client);
+    let intake = server.stop();
+    assert_eq!(entries(&intake), [svc(1)]);
+}
+
+#[test]
+fn trailing_whitespace_and_the_final_newline_are_still_fine() {
+    let dir = sock_scratch("sock-trailing-ws");
+    let mut intake = open(&dir, at(0));
+    let one = request_line(&[svc(1)]);
+    let answer: Value = serde_json::from_str(&intake::wire::handle_line(
+        &mut intake,
+        format!("{one} \t \r\n").as_bytes(),
+        at(1),
+    ))
+    .unwrap();
+    assert_eq!(answer["results"][0]["status"], "appended", "{answer}");
+    // Over the socket: the line's own newline, and a CR before it.
+    let server = Server::start(&sock(&dir), intake, Duration::from_secs(3600)).unwrap();
+    let mut stream = UnixStream::connect(sock(&dir)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    stream
+        .write_all(format!("{}  \r\n", request_line(&[svc(2)])).as_bytes())
+        .unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let v: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(v["results"][0]["status"], "appended", "{v}");
+    drop(reader);
+    drop(stream);
+    let intake = server.stop();
+    assert_eq!(entries(&intake).len(), 2);
+}
+
+#[test]
+fn keys_written_with_json_escapes_are_accepted_as_they_were_by_the_derive() {
+    // Every known key spelled with an escape: "\u0072equest" is "request", "\u0072ecords" is
+    // "records" (and a letter in the middle for good measure).
+    let dir = sock_scratch("wire-escaped-keys");
+    let mut intake = open(&dir, at(0));
+    let body = String::from_utf8(svc(1)).unwrap();
+    for (n, line) in [
+        format!(r#"{{"\u0072equest":"{REQUEST}","\u0072ecords":[{body}]}}"#),
+        format!(r#"{{"req\u0075est":"{REQUEST}","rec\u006fr\u0064s":[{body}]}}"#),
+        format!(
+            r#"{{"\u0072\u0065\u0071\u0075\u0065\u0073\u0074":"{REQUEST}","records":[{body}]}}"#
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let answer: Value = serde_json::from_str(&intake::wire::handle_line(
+            &mut intake,
+            line.as_bytes(),
+            at(1 + n as u64),
+        ))
+        .unwrap();
+        // The first is appended, the repeats are duplicates of it: all three were *read*.
+        assert!(answer["error"].is_null(), "{line}: {answer}");
+        assert_eq!(answer["tree_size"], 1, "{line}: {answer}");
+    }
+    // An escaped key that spells a duplicate or an unknown field is still refused as such.
+    for (line, word) in [
+        (
+            format!(r#"{{"request":"{REQUEST}","\u0072equest":"x","records":[]}}"#),
+            "duplicate field",
+        ),
+        (
+            format!(r#"{{"request":"{REQUEST}","records":[],"\u0065xtra":1}}"#),
+            "unknown field `extra`",
+        ),
+    ] {
+        let answer: Value = serde_json::from_str(&intake::wire::handle_line(
+            &mut intake,
+            line.as_bytes(),
+            at(9),
+        ))
+        .unwrap();
+        let error = answer["error"].as_str().unwrap_or_default();
+        assert!(error.contains(word), "{line}: {answer}");
+    }
+    assert_eq!(entries(&intake), [svc(1)]);
+}
+
+#[test]
+fn an_unknown_field_named_like_the_batch_word_is_an_ordinary_unknown_field() {
+    // The batch refusal is the visitor's exact signal, not a word in the error text: a field
+    // that merely carries the name gets the unknown-field refusal, not the batch line.
+    let dir = sock_scratch("wire-batch-word-field");
+    let server = Server::start(&sock(&dir), open(&dir, at(0)), Duration::from_secs(3600)).unwrap();
+    let mut client = Client::connect(&sock(&dir));
+    let answer = client.line(&format!(
+        r#"{{"request":"{REQUEST}","records":[],"E-JOURNAL-BATCH":1}}"#
+    ));
+    let error = answer["error"].as_str().unwrap_or_default();
+    assert!(
+        error.starts_with("not an append request: unknown field `E-JOURNAL-BATCH`"),
+        "{answer}"
+    );
+    assert!(!error.contains("over the limit"), "{answer}");
+    // The real batch refusal is still the batch line, on the same connection.
+    let records: Vec<Vec<u8>> = (1..=MAX_BATCH_RECORDS as u64 + 1).map(svc).collect();
+    let answer = client.append(&records);
+    let error = answer["error"].as_str().unwrap_or_default();
+    assert!(
+        error.starts_with("E-JOURNAL-BATCH: over the limit of"),
+        "{answer}"
+    );
+    drop(client);
+    server.stop();
+}
+
 #[test]
 fn the_socket_is_for_the_owner_and_the_group_and_a_stale_one_is_replaced() {
     let dir = sock_scratch("sock-mode");
@@ -1067,21 +1214,48 @@ fn connections_over_the_bound_are_refused_and_counted() {
     server.stop();
 }
 
+/// How long the reap test waits for a finished connection's worker to exit.
+const WORKER_EXIT_DEADLINE: Duration = Duration::from_secs(5);
+
+/// Wait (bounded by [`WORKER_EXIT_DEADLINE`]) until the server has no live worker.
+fn wait_for_no_live_workers(server: &Server) {
+    let deadline = std::time::Instant::now() + WORKER_EXIT_DEADLINE;
+    while server.live_workers() != 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{} worker(s) still live after {WORKER_EXIT_DEADLINE:?}",
+            server.live_workers()
+        );
+        std::thread::yield_now();
+    }
+}
+
 #[test]
 fn finished_workers_are_reaped_and_the_handle_list_stays_bounded() {
     // Many short connections: each is joined and dropped as the next arrives, so the
-    // accept loop's handle structure never grows past the connection bound.
+    // accept loop's handle structure never grows past the connection bound. A worker is only
+    // reaped after it has noticed its client's EOF, so the test waits for each worker's exit
+    // (observed on the server, no sleeps) before the next connect: under load the next
+    // connection is then never refused for want of a slot that is about to free.
     let dir = sock_scratch("bound-reap");
     let limits = Limits {
         max_connections: 3,
         ..bound_limits()
     };
     let server = start_bounded(&dir, limits);
+    let mut most_handles = 0;
     for seq in 1..=30u64 {
         let mut client = Client::connect(&sock(&dir));
         let answer = client.append(&[svc(seq)]);
         assert_eq!(answer["results"][0]["status"], "appended", "seq {seq}");
+        most_handles = most_handles.max(server.tracked_handles());
+        assert!(
+            server.tracked_handles() <= limits.max_connections,
+            "seq {seq}: {} handles tracked",
+            server.tracked_handles()
+        );
         drop(client);
+        wait_for_no_live_workers(&server);
     }
     // And the server is still serving normally afterwards.
     let mut client = Client::connect(&sock(&dir));
@@ -1090,7 +1264,15 @@ fn finished_workers_are_reaped_and_the_handle_list_stays_bounded() {
         "appended"
     );
     drop(client);
+    wait_for_no_live_workers(&server);
     assert_eq!(server.refused_connections(), 0);
+    // 31 connections went through a list bounded by 3: the finished ones were reaped. Without
+    // the reaping the list would hold all of them and the fourth connection would be refused.
+    assert!(
+        most_handles <= limits.max_connections,
+        "the handle list reached {most_handles}"
+    );
+    assert!(server.tracked_handles() <= limits.max_connections);
     let intake = server.stop();
     assert_eq!(entries(&intake).len(), 31);
 }
@@ -1238,96 +1420,7 @@ fn a_partial_line_left_in_the_carry_counts_as_started_for_the_stall_bound() {
 }
 
 // ---- F3: the batch bound is enforced while parsing ----
-
-fn vm_hwm_kib() -> u64 {
-    // Peak resident set size (VmHWM) from /proc/self/status, in KiB.
-    let status = fs::read_to_string("/proc/self/status").unwrap();
-    for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("VmHWM:") {
-            return rest
-                .trim()
-                .trim_end_matches(" kB")
-                .parse()
-                .expect("VmHWM value");
-        }
-    }
-    panic!("no VmHWM in /proc/self/status");
-}
-
-#[test]
-fn a_pathological_overlong_batch_is_refused_while_parsing_and_memory_stays_bounded() {
-    // F3: a ~16,777,271-byte line of 8.4 million tiny (`""`-like) record entries. Before the
-    // fix the whole line was parsed into a `Vec` of every element (peak +~165 MiB) before the
-    // batch bound was checked, under the intake lock. Now the visitor errors at element
-    // MAX_BATCH_RECORDS+1, the server refuses before taking the lock, and nothing past the
-    // bound is materialised.
-    //
-    // The line is 8,388,000 entries of `0` (1 byte each + comma) inside the request framing:
-    // 54 (prefix) + 8,388,000 + 8,387,999 (commas) + 2 (suffix) ≈ 16,776,055 bytes, within
-    // MAX_REQUEST_LINE_BYTES, so the line bound itself does not fire — the batch bound does.
-    let dir = sock_scratch("bound-batch-pathological");
-    let server = start_bounded(&dir, Limits::default());
-    let mut stream = UnixStream::connect(sock(&dir)).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(15)))
-        .unwrap();
-    let mut reader = BufReader::new(stream.try_clone().unwrap());
-
-    let tiny_count = 8_388_000usize;
-    let mut line_bytes: Vec<u8> = Vec::with_capacity(16_800_000);
-    line_bytes.extend_from_slice(format!(r#"{{"request":"{REQUEST}","records":["#).as_bytes());
-    for i in 0..tiny_count {
-        if i > 0 {
-            line_bytes.push(b',');
-        }
-        line_bytes.push(b'0');
-    }
-    line_bytes.extend_from_slice(b"]}");
-    assert!(
-        line_bytes.len() <= MAX_REQUEST_LINE_BYTES,
-        "{} > {MAX_REQUEST_LINE_BYTES}",
-        line_bytes.len()
-    );
-
-    // VmHWM is a high-water mark: it never goes down, so measure before the refusal and after.
-    // Growth is asserted < 32 MiB: the accepted prefix is 256 tiny entries plus serde's
-    // per-element bookkeeping, and the line itself is already held by the server as the read
-    // buffer (that is the counted line bound, not batch materialisation). Without the fix this
-    // grew by ~165 MiB; 32 MiB leaves headroom for allocator arenas while still failing the
-    // old code by a wide margin.
-    let before = vm_hwm_kib();
-    stream.write_all(&line_bytes).unwrap();
-    stream.write_all(b"\n").unwrap();
-    stream.flush().unwrap();
-    let mut answer = String::new();
-    reader.read_line(&mut answer).unwrap();
-    let v: Value = serde_json::from_str(&answer).unwrap();
-    let after = vm_hwm_kib();
-    assert!(
-        v["error"]
-            .as_str()
-            .is_some_and(|e| e.contains("E-JOURNAL-BATCH")),
-        "{v}"
-    );
-    assert!(v.get("results").is_none(), "{v}");
-    // The connection stays open and the next valid request is served.
-    let mut client = Client {
-        stream: stream.try_clone().unwrap(),
-        reader: BufReader::new(stream.try_clone().unwrap()),
-    };
-    let answer = client.append(&[svc(1)]);
-    assert_eq!(answer["results"][0]["status"], "appended", "{answer}");
-    let growth_kib = after.saturating_sub(before);
-    eprintln!("F3 VmHWM: before {before} KiB, after {after} KiB, growth {growth_kib} KiB");
-    assert!(
-        growth_kib < 32 * 1024,
-        "VmHWM grew {growth_kib} KiB (allowed < 32768 KiB): before {before} KiB, after {after} KiB"
-    );
-    drop(reader);
-    drop(stream);
-    let intake = server.stop();
-    assert_eq!(entries(&intake).len(), 1);
-}
+// (the memory-bound test is in `memory_bound.rs`: it measures the whole process.)
 
 #[test]
 fn a_batch_of_exactly_max_records_is_accepted() {

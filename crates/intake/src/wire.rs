@@ -31,6 +31,8 @@ use crate::{Answer, Intake, Moment, Outcome};
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
+use std::borrow::Cow;
+use std::cell::Cell;
 use std::fmt;
 
 /// The request name and version.
@@ -68,11 +70,14 @@ impl ParseError {
 /// `Vec` of all of them) and the error aborts the parse at that point rather than after the
 /// whole line has been read. Memory stays bounded by the bound, not by the sender's element
 /// count.
-struct BoundedRecords {
+struct BoundedRecords<'f> {
     max: usize,
+    /// Set by the visitor, and only by it, when it errors at the (max + 1)-th element: the
+    /// exact signal that the batch bound fired (the error text is not trusted for this).
+    over: &'f Cell<bool>,
 }
 
-impl<'de> Visitor<'de> for BoundedRecords {
+impl<'de> Visitor<'de> for BoundedRecords<'_> {
     type Value = Vec<&'de RawValue>;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -83,6 +88,7 @@ impl<'de> Visitor<'de> for BoundedRecords {
         let mut out: Vec<&'de RawValue> = Vec::new();
         while let Some(record) = seq.next_element()? {
             if out.len() >= self.max {
+                self.over.set(true);
                 return Err(de::Error::custom("E-JOURNAL-BATCH"));
             }
             out.push(record);
@@ -91,7 +97,7 @@ impl<'de> Visitor<'de> for BoundedRecords {
     }
 }
 
-impl<'de> DeserializeSeed<'de> for BoundedRecords {
+impl<'de> DeserializeSeed<'de> for BoundedRecords<'_> {
     type Value = Vec<&'de RawValue>;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
@@ -127,19 +133,21 @@ impl ParsedRequest<'_> {
 /// Field handling (unknown fields refused, missing and duplicate fields refused) matches what
 /// the old `#[derive(Deserialize)] #[serde(deny_unknown_fields)]` did; the derive cannot count
 /// the `records` sequence while parsing, which is why this is hand-written.
-struct RequestSeed {
+struct RequestSeed<'f> {
     max_batch_records: usize,
+    over: &'f Cell<bool>,
 }
 
-impl<'de> DeserializeSeed<'de> for RequestSeed {
+impl<'de> DeserializeSeed<'de> for RequestSeed<'_> {
     type Value = ParsedRequest<'de>;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        struct RequestVisitor {
+        struct RequestVisitor<'f> {
             max_batch_records: usize,
+            over: &'f Cell<bool>,
         }
 
-        impl<'de> Visitor<'de> for RequestVisitor {
+        impl<'de> Visitor<'de> for RequestVisitor<'_> {
             type Value = ParsedRequest<'de>;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -149,8 +157,10 @@ impl<'de> DeserializeSeed<'de> for RequestSeed {
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut request: Option<String> = None;
                 let mut records: Option<Vec<&'de RawValue>> = None;
-                while let Some(key) = map.next_key::<&str>()? {
-                    match key {
+                // A `Cow`, not a `&str`: a key written with a JSON escape (`"\u0072equest"`)
+                // cannot be borrowed from the line and must still be accepted.
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match &*key {
                         "request" => {
                             if request.is_some() {
                                 return Err(de::Error::duplicate_field("request"));
@@ -163,6 +173,7 @@ impl<'de> DeserializeSeed<'de> for RequestSeed {
                             }
                             records = Some(map.next_value_seed(BoundedRecords {
                                 max: self.max_batch_records,
+                                over: self.over,
                             })?);
                         }
                         other => {
@@ -178,6 +189,7 @@ impl<'de> DeserializeSeed<'de> for RequestSeed {
 
         deserializer.deserialize_map(RequestVisitor {
             max_batch_records: self.max_batch_records,
+            over: self.over,
         })
     }
 }
@@ -190,20 +202,22 @@ pub(crate) fn parse_request<'a>(
     line: &'a [u8],
     limits: &Limits,
 ) -> Result<ParsedRequest<'a>, ParseError> {
+    let over = Cell::new(false);
     let seed = RequestSeed {
         max_batch_records: limits.max_batch_records,
+        over: &over,
     };
-    match seed.deserialize(&mut serde_json::Deserializer::from_slice(line)) {
+    let mut de = serde_json::Deserializer::from_slice(line);
+    // The value, then the end of the input: trailing bytes (`{..} x`, `{..}{..}`) are as
+    // malformed as they always were. Only trailing whitespace is fine.
+    let parsed = seed.deserialize(&mut de).and_then(|r| de.end().map(|()| r));
+    match parsed {
         Ok(request) => Ok(request),
-        Err(e) => {
-            // `serde_json` erases the visitor's error type into its own; the marker survives
-            // only as the message this visitor raised it with.
-            if e.to_string().contains("E-JOURNAL-BATCH") {
-                Err(ParseError::BatchTooLarge)
-            } else {
-                Err(ParseError::Json(e))
-            }
-        }
+        // `serde_json` erases the visitor's error type into its own, so the visitor says
+        // through `over` that it was the one that refused; an error whose text merely
+        // contains the word (an unknown field of that name) is an ordinary one.
+        Err(_) if over.get() => Err(ParseError::BatchTooLarge),
+        Err(e) => Err(ParseError::Json(e)),
     }
 }
 
