@@ -340,6 +340,72 @@ pub struct Config {
     pub check_records: bool,
 }
 
+/// Default verifier identifier recorded in [`VerifyResult::verifier`].
+pub const VERIFIER_VERSION: &str = concat!("cotj/", env!("CARGO_PKG_VERSION"));
+
+/// The highest verified signed checkpoint seen during verification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedCheckpoint {
+    /// The number of leaves covered by the signed checkpoint.
+    pub size: u64,
+    /// The RFC 6962 root hash at that size.
+    pub root: Hash,
+    /// The exact verified signed-note signature line (`"— <name> <base64>"`).
+    pub signature: String,
+}
+
+/// The verified signed checkpoint carried inside a [`VerifyResult`].
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VerifyResultCheckpoint {
+    /// The RFC 6962 root hash as 64 lowercase hexadecimal characters.
+    pub root: String,
+    /// The exact verified signed-note signature line (`"— <name> <base64>"`).
+    pub signature: String,
+    /// The number of leaves covered by the checkpoint.
+    pub size: u64,
+}
+
+/// The JCS-serialised verification result object written to `verify/<size>.json`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VerifyResult {
+    /// The highest verified signed checkpoint.
+    pub checkpoint: VerifyResultCheckpoint,
+    /// `true` if and only if verification produced no findings.
+    pub consistent: bool,
+    /// Findings formatted as `"<reason>\t<detail>"`; empty when consistent.
+    pub findings: Vec<String>,
+    /// Verification timestamp in nanoseconds since the Unix epoch.
+    pub verified_at_ns: u64,
+    /// Non-empty identifier of the verifier that produced this result.
+    pub verifier: String,
+}
+
+impl VerifyResult {
+    /// Fail-closed usability check: true only when `consistent` is true and `findings` is empty.
+    pub fn is_usable(&self) -> bool {
+        self.consistent && self.findings.is_empty()
+    }
+
+    /// Serialise this result object as RFC 8785 canonical JSON (JCS).
+    pub fn to_canonical_json(&self) -> Result<Vec<u8>, serde_json::Error> {
+        serde_json_canonicalizer::to_vec(self)
+    }
+}
+
+/// Write a [`VerifyResult`] as RFC 8785 canonical JSON to `verify/<size>.json` in `store`,
+/// returning the key written.
+pub fn write_result<S: ObjectStore>(
+    store: &S,
+    result: &VerifyResult,
+) -> Result<String, upload::StoreError> {
+    let bytes = result
+        .to_canonical_json()
+        .map_err(|e| upload::StoreError::Transport(format!("encode verify result: {e}")))?;
+    let key = format!("verify/{}.json", result.checkpoint.size);
+    store.put(&key, &bytes)?;
+    Ok(key)
+}
+
 /// The result of a verification.
 #[derive(Debug, Default)]
 pub struct Report {
@@ -349,6 +415,8 @@ pub struct Report {
     pub size: Option<u64>,
     /// The root at that size, if the tiles gave one.
     pub root: Option<Hash>,
+    /// The highest verified signed checkpoint, if any (never populated from an unsigned `head`).
+    pub signed_checkpoint: Option<SignedCheckpoint>,
     /// Gaps in producer sequences that the log itself records (`evidence_lost` with a `gap`).
     /// Listed, not findings: a recorded gap is evidence, and the log stays consistent.
     pub recorded_gaps: Vec<String>,
@@ -372,6 +440,37 @@ impl Report {
     pub fn reasons(&self) -> Vec<Reason> {
         self.findings.iter().map(|f| f.reason).collect()
     }
+
+    /// Build the [`VerifyResult`] for the highest verified signed checkpoint.
+    ///
+    /// Returns `None` if no verified signed checkpoint exists or if `verifier` is empty.
+    pub fn result_object(
+        &self,
+        verifier: impl Into<String>,
+        verified_at_ns: u64,
+    ) -> Option<VerifyResult> {
+        let verifier = verifier.into();
+        if verifier.is_empty() {
+            return None;
+        }
+        let cp = self.signed_checkpoint.as_ref()?;
+        let findings: Vec<String> = self
+            .findings
+            .iter()
+            .map(|f| format!("{}\t{}", f.reason, f.detail))
+            .collect();
+        Some(VerifyResult {
+            checkpoint: VerifyResultCheckpoint {
+                root: cp.root.to_hex(),
+                signature: cp.signature.clone(),
+                size: cp.size,
+            },
+            consistent: findings.is_empty(),
+            findings,
+            verified_at_ns,
+            verifier,
+        })
+    }
 }
 
 struct Run<'a> {
@@ -389,10 +488,10 @@ impl Run<'_> {
     }
 
     /// Open a signed checkpoint note; a refusal becomes a finding and `None`.
-    fn open(&mut self, what: &str, bytes: &[u8]) -> Option<Checkpoint> {
-        match self.cfg.verifier.open(bytes) {
-            Ok(cp) if cp.origin == self.cfg.origin => Some(cp),
-            Ok(cp) => {
+    fn open(&mut self, what: &str, bytes: &[u8]) -> Option<(Checkpoint, String)> {
+        match self.cfg.verifier.open_with_signature(bytes) {
+            Ok((cp, sig)) if cp.origin == self.cfg.origin => Some((cp, sig)),
+            Ok((cp, _)) => {
                 self.find(
                     Reason::CheckpointOrigin,
                     format!("{what}: origin is {:?}", cp.origin),
@@ -421,7 +520,7 @@ pub fn verify(src: &dyn Source, cfg: &Config) -> io::Result<Report> {
     };
 
     // 1. The signed checkpoints: per size, and the latest (and its versions, where kept).
-    let mut signed: BTreeMap<u64, Checkpoint> = BTreeMap::new();
+    let mut signed: BTreeMap<u64, (Checkpoint, String)> = BTreeMap::new();
     for path in src.list("checkpoints")? {
         let name = path
             .strip_prefix("checkpoints/")
@@ -430,7 +529,7 @@ pub fn verify(src: &dyn Source, cfg: &Config) -> io::Result<Report> {
         let Some(bytes) = src.read(&path)? else {
             continue;
         };
-        let Some(cp) = run.open(&path, &bytes) else {
+        let Some((cp, sig)) = run.open(&path, &bytes) else {
             continue;
         };
         if name != cp.size.to_string() {
@@ -440,12 +539,12 @@ pub fn verify(src: &dyn Source, cfg: &Config) -> io::Result<Report> {
             );
             continue;
         }
-        signed.insert(cp.size, cp);
+        signed.insert(cp.size, (cp, sig));
     }
     let staged = src.staged();
     let mut latest: Option<Checkpoint> = None;
     for (i, bytes) in src.checkpoint_versions()?.iter().enumerate() {
-        let Some(cp) = run.open(&format!("checkpoint version {i}"), bytes) else {
+        let Some((cp, sig)) = run.open(&format!("checkpoint version {i}"), bytes) else {
             continue;
         };
         if let Some(prev) = &latest {
@@ -467,7 +566,7 @@ pub fn verify(src: &dyn Source, cfg: &Config) -> io::Result<Report> {
         // EVERY version counts (the passive witness, cut 3): it must agree with its per-size
         // file and have one. Each is then checked against the tree as a prefix below.
         match signed.get(&cp.size) {
-            Some(s) if s.root != cp.root => run.find(
+            Some((s, _)) if s.root != cp.root => run.find(
                 Reason::Fork,
                 format!(
                     "checkpoint version {i} and checkpoints/{} have different roots",
@@ -483,7 +582,7 @@ pub fn verify(src: &dyn Source, cfg: &Config) -> io::Result<Report> {
                         cp.size, cp.size
                     ),
                 );
-                signed.insert(cp.size, cp.clone());
+                signed.insert(cp.size, (cp.clone(), sig));
             }
         }
         latest = Some(cp);
@@ -561,10 +660,17 @@ pub fn verify(src: &dyn Source, cfg: &Config) -> io::Result<Report> {
             None => run.find(Reason::HeadMalformed, "head is not a checkpoint text"),
         }
     }
-    let top_signed = signed.last_key_value().map(|(_, c)| c.clone());
+    let top_signed = signed
+        .last_key_value()
+        .map(|(_, (c, sig))| (c.clone(), sig.clone()));
+    run.report.signed_checkpoint = top_signed.as_ref().map(|(c, sig)| SignedCheckpoint {
+        size: c.size,
+        root: c.root,
+        signature: sig.clone(),
+    });
     let target: Checkpoint = match (&top_signed, &head) {
-        (Some(s), Some(h)) if h.size > s.size => h.clone(),
-        (Some(s), Some(h)) => {
+        (Some((s, _)), Some(h)) if h.size > s.size => h.clone(),
+        (Some((s, _)), Some(h)) => {
             if h.size < s.size {
                 run.find(
                     Reason::HeadBehindCheckpoint,
@@ -578,7 +684,7 @@ pub fn verify(src: &dyn Source, cfg: &Config) -> io::Result<Report> {
             }
             s.clone()
         }
-        (Some(s), None) => s.clone(),
+        (Some((s, _)), None) => s.clone(),
         (None, Some(h)) => h.clone(),
         (None, None) => return Ok(run.report),
     };
@@ -610,7 +716,7 @@ pub fn verify(src: &dyn Source, cfg: &Config) -> io::Result<Report> {
         let mut sizes: BTreeSet<u64> = signed.keys().copied().collect();
         sizes.insert(target.size);
         run.other_tiles(tree, entries.as_deref(), &sizes)?;
-        for (size, cp) in &signed {
+        for (size, (cp, _)) in &signed {
             if *size < target.size && tree.root_at(*size).ok() != Some(cp.root) {
                 run.find(
                     Reason::Fork,

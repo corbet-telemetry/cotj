@@ -675,7 +675,9 @@ name = "verify"
 version = "0.1.0"
 dependencies = [
  "journal",
+ "serde",
  "serde_json",
+ "serde_json_canonicalizer",
  "sha2",
  "store",
  "upload",

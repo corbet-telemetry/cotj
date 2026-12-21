@@ -17,16 +17,20 @@ mod signer;
 use std::io::Write;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: cotj <verify|serve|upload> <arguments> (each subcommand with no arguments prints its own)";
+const USAGE: &str = "usage: cotj <verify|serve|upload|--version|-V> <arguments> (each subcommand with no arguments prints its own)";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let env = |name: &str| std::env::var(name).ok();
     let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
-    let code = match args.split_first() {
-        Some((sub, rest)) if sub == "verify" => verify::cli::run(rest, &env, &mut out, &mut err),
-        Some((sub, rest)) if sub == "serve" => cli::run_serve(rest, &env, &mut out, &mut err),
-        Some((sub, rest)) if sub == "upload" => cli::run_upload_cli(rest, &env, &mut out, &mut err),
+    let code = match args.as_slice() {
+        [flag] if flag == "--version" || flag == "-V" => {
+            let _ = writeln!(out, "cotj {}", env!("CARGO_PKG_VERSION"));
+            0
+        }
+        [sub, rest @ ..] if sub == "verify" => verify::cli::run(rest, &env, &mut out, &mut err),
+        [sub, rest @ ..] if sub == "serve" => cli::run_serve(rest, &env, &mut out, &mut err),
+        [sub, rest @ ..] if sub == "upload" => cli::run_upload_cli(rest, &env, &mut out, &mut err),
         _ => {
             let _ = writeln!(err, "{USAGE}");
             2

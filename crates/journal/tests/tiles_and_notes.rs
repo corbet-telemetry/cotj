@@ -503,6 +503,89 @@ fn verifier_keys_are_checked() {
     assert_eq!(origin("2027"), "cotj-journal.invalid/2027");
 }
 
+#[test]
+fn open_with_signature_returns_exact_matching_line() {
+    let s = signer();
+    let v = Verifier::from_vkey(&s.vkey()).unwrap();
+    let c = cp(5);
+    let note = sign_checkpoint(&c, &s).unwrap();
+    let expected_sig = note
+        .split_once("\n\n")
+        .unwrap()
+        .1
+        .strip_suffix('\n')
+        .unwrap()
+        .to_string();
+    assert!(expected_sig.starts_with("\u{2014} cotj-journal.invalid/t "));
+    assert!(!expected_sig.ends_with('\n'));
+
+    // single signature
+    let (got_cp, got_sig) = v.open_with_signature(note.as_bytes()).unwrap();
+    assert_eq!(got_cp, c);
+    assert_eq!(got_sig, expected_sig);
+
+    // multi-signature: another key's signature before and after ours
+    let other_signer = Ed25519Signer::from_seed("other.example/log", [7; 32]).unwrap();
+    let other_note = sign_checkpoint(&c, &other_signer).unwrap();
+    let other_sig = other_note
+        .split_once("\n\n")
+        .unwrap()
+        .1
+        .strip_suffix('\n')
+        .unwrap();
+    let same_name_other_key = Ed25519Signer::from_seed(origin("t"), [9; 32]).unwrap();
+    let same_name_sig = sign_checkpoint(&c, &same_name_other_key)
+        .unwrap()
+        .split_once("\n\n")
+        .unwrap()
+        .1
+        .strip_suffix('\n')
+        .unwrap()
+        .to_string();
+
+    let before = format!("{}\n{other_sig}\n{expected_sig}\n", c.text());
+    assert_eq!(
+        v.open_with_signature(before.as_bytes()).unwrap(),
+        (c.clone(), expected_sig.clone())
+    );
+
+    let after = format!("{}\n{expected_sig}\n{other_sig}\n", c.text());
+    assert_eq!(
+        v.open_with_signature(after.as_bytes()).unwrap(),
+        (c.clone(), expected_sig.clone())
+    );
+
+    let sandwiched = format!(
+        "{}\n{other_sig}\n{same_name_sig}\n{expected_sig}\n{other_sig}\n",
+        c.text()
+    );
+    assert_eq!(
+        v.open_with_signature(sandwiched.as_bytes()).unwrap(),
+        (c.clone(), expected_sig.clone())
+    );
+
+    // only another key's signature is refused
+    let only_other = format!("{}\n{other_sig}\n", c.text());
+    assert_eq!(
+        v.open_with_signature(only_other.as_bytes()),
+        Err(NoteError::NoValidSignature)
+    );
+
+    // valid signature followed by a bad signature for this key is still rejected
+    let mut bad_sig = expected_sig.clone().into_bytes();
+    let idx = bad_sig.len() - 6;
+    bad_sig[idx] = if bad_sig[idx] == b'A' { b'B' } else { b'A' };
+    let good_then_bad = format!(
+        "{}\n{expected_sig}\n{}\n",
+        c.text(),
+        String::from_utf8(bad_sig).unwrap()
+    );
+    assert_eq!(
+        v.open_with_signature(good_then_bad.as_bytes()),
+        Err(NoteError::BadSignature)
+    );
+}
+
 #[allow(non_snake_case)]
 fn B64(h: &Hash) -> String {
     use base64::{Engine, engine::general_purpose::STANDARD};

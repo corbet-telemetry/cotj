@@ -41,3 +41,11 @@ fn no_subcommand_and_an_unknown_one_are_usage_errors() {
     assert_eq!(cotj(&["nothing"]).0, 2);
     assert_eq!(cotj(&["verify"]).0, 2);
 }
+
+#[test]
+fn version_flags_print_version_and_exit_0() {
+    let expected = format!("cotj {}\n", env!("CARGO_PKG_VERSION"));
+    assert_eq!(cotj(&["--version"]), (0, expected.clone()));
+    assert_eq!(cotj(&["-V"]), (0, expected));
+    assert_eq!(cotj(&["--version", "extra"]).0, 2);
+}

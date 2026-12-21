@@ -963,3 +963,86 @@ fn the_server_keeps_every_version_locked() {
     }
     assert_eq!(remote.versions("checkpoint").unwrap().len(), 2);
 }
+
+/// `cotj verify --s3 ... --write-result` writes `verify/<size>.json` into MinIO and reads it back
+/// verbatim for both consistent and inconsistent runs, and writes nothing when no checkpoint exists.
+#[test]
+fn the_command_line_writes_verify_result_to_minio() {
+    let Some(minio) = Minio::start("write-result") else {
+        return;
+    };
+    let mut local = Local::new("cli-res");
+    let remote = minio.store("res-log");
+    local.step(100);
+    local.uploader(&remote).upload().unwrap();
+    local.step(300);
+    local.uploader(&remote).upload().unwrap();
+    let run = |remote_prefix: &str| {
+        let args: Vec<String> = [
+            "--vkey",
+            &signer().vkey(),
+            "--s3",
+            &format!("http://127.0.0.1:{}", minio.port),
+            "--bucket",
+            BUCKET,
+            "--prefix",
+            remote_prefix,
+            "--write-result",
+        ]
+        .iter()
+        .map(|a| (*a).to_string())
+        .collect();
+        let env = |name: &str| match name {
+            "COT_S3_ACCESS_KEY" => Some(ACCESS.to_string()),
+            "COT_S3_SECRET_KEY" => Some(SECRET.to_string()),
+            _ => None,
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = verify::cli::run(&args, &env, &mut out, &mut err);
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    };
+
+    // Consistent run writes verify/300.json with consistent: true and findings: []
+    let (code, out, err) = run("res-log");
+    assert_eq!(code, 0, "out={out} err={err}");
+    assert_eq!(err, "");
+    assert!(out.contains("consistent\tsize 300\n"), "{out}");
+    assert!(out.contains("result_written\tverify/300.json\n"), "{out}");
+    let raw = remote.get("verify/300.json").unwrap().unwrap();
+    let parsed: verify::VerifyResult = serde_json::from_slice(&raw).unwrap();
+    assert!(parsed.is_usable());
+    assert!(parsed.consistent);
+    assert!(parsed.findings.is_empty());
+    assert_eq!(parsed.checkpoint.size, 300);
+    assert_eq!(parsed.verifier, verify::VERIFIER_VERSION);
+    assert_eq!(raw, parsed.to_canonical_json().unwrap());
+
+    // Corrupt a tile -> inconsistent run exits 1 and writes a new version of verify/300.json
+    let mut tile = local.file("tile/0/000");
+    tile[40] ^= 1;
+    remote.put("tile/0/000", &tile).unwrap();
+    let (code, out, err) = run("res-log");
+    assert_eq!(code, 1, "out={out} err={err}");
+    assert!(out.contains("root_mismatch\t"), "{out}");
+    assert!(out.contains("result_written\tverify/300.json\n"), "{out}");
+    let raw_bad = remote.get("verify/300.json").unwrap().unwrap();
+    let parsed_bad: verify::VerifyResult = serde_json::from_slice(&raw_bad).unwrap();
+    assert!(!parsed_bad.is_usable());
+    assert!(!parsed_bad.consistent);
+    assert!(!parsed_bad.findings.is_empty());
+    assert_eq!(parsed_bad.checkpoint.size, 300);
+    assert_eq!(raw_bad, parsed_bad.to_canonical_json().unwrap());
+    assert_eq!(remote.versions("verify/300.json").unwrap().len(), 2);
+
+    // Empty prefix with no signed checkpoint -> writes nothing, exits 1
+    let empty = minio.store("res-empty");
+    let (code, out, err) = run("res-empty");
+    assert_eq!(code, 1, "out={out} err={err}");
+    assert!(!out.contains("result_written"), "{out}");
+    assert!(err.contains("no verified signed checkpoint"), "{err}");
+    assert!(empty.list("verify/").unwrap().is_empty());
+}

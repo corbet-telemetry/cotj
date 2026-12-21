@@ -269,11 +269,24 @@ impl Verifier {
     /// Signatures from unknown keys are ignored; a signature from this key that fails rejects the
     /// note; at least one signature of this key must verify.
     pub fn open(&self, note: &[u8]) -> Result<Checkpoint, NoteError> {
-        Checkpoint::parse(&self.open_text(note)?)
+        self.open_with_signature(note).map(|(cp, _)| cp)
+    }
+
+    /// Verify a signed note and return both the checkpoint it carries and the exact verified
+    /// signature line for this key (`"— <name> <base64>"`, with no trailing newline).
+    ///
+    /// Uses the same verification rules as [`Verifier::open`] and [`Verifier::open_text`].
+    pub fn open_with_signature(&self, note: &[u8]) -> Result<(Checkpoint, String), NoteError> {
+        let (text, sig_line) = self.open_text_with_signature(note)?;
+        Ok((Checkpoint::parse(&text)?, sig_line))
     }
 
     /// Verify a signed note and return its text (the signed part, with the final newline).
     pub fn open_text(&self, note: &[u8]) -> Result<String, NoteError> {
+        self.open_text_with_signature(note).map(|(text, _)| text)
+    }
+
+    fn open_text_with_signature(&self, note: &[u8]) -> Result<(String, String), NoteError> {
         let note = std::str::from_utf8(note).map_err(|_| NoteError::Format("not UTF-8"))?;
         if note.chars().any(|c| c < ' ' && c != '\n') {
             return Err(NoteError::Format("control character"));
@@ -285,7 +298,7 @@ impl Verifier {
         let sigs = sigs
             .strip_suffix('\n')
             .ok_or(NoteError::Format("signature line has no newline"))?;
-        let mut verified = false;
+        let mut verified_line: Option<&str> = None;
         for line in sigs.split('\n') {
             let rest = line.strip_prefix("\u{2014} ").ok_or(NoteError::Format(
                 "signature line does not start with an em dash",
@@ -306,11 +319,13 @@ impl Verifier {
             self.key
                 .verify(text.as_bytes(), &Signature::from_bytes(&sig))
                 .map_err(|_| NoteError::BadSignature)?;
-            verified = true;
+            if verified_line.is_none() {
+                verified_line = Some(line);
+            }
         }
-        if !verified {
+        let Some(sig_line) = verified_line else {
             return Err(NoteError::NoValidSignature);
-        }
-        Ok(text.to_string())
+        };
+        Ok((text.to_string(), sig_line.to_string()))
     }
 }

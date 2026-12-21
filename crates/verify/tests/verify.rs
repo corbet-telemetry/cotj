@@ -15,7 +15,10 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use store::FsLog;
-use verify::{Config, DirSource, Reason, Source, verify};
+use verify::{
+    Config, DirSource, Reason, SignedCheckpoint, Source, VERIFIER_VERSION, VerifyResult,
+    VerifyResultCheckpoint, verify, write_result,
+};
 
 use Reason::*;
 
@@ -962,4 +965,431 @@ fn an_unreadable_log_is_an_error_not_a_finding() {
     fs::set_permissions(&tile, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
     let err = verify(&DirSource(dir), &config(&golden_signer(), false)).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+}
+
+// ---- verify result object (verify/<size>.json) ----
+
+#[test]
+fn verify_result_canonical_json_schema_and_usability() {
+    let dir = golden("result-schema");
+    let report = verify(&DirSource(dir.clone()), &config(&golden_signer(), false)).unwrap();
+    assert!(report.findings.is_empty());
+
+    // empty verifier string is refused
+    assert!(
+        report
+            .result_object("", 1_797_897_600_000_000_000)
+            .is_none()
+    );
+
+    let ts: u64 = 1_797_897_600_000_000_000;
+    let res = report.result_object(VERIFIER_VERSION, ts).unwrap();
+    assert!(res.is_usable());
+    assert!(res.consistent);
+    assert!(res.findings.is_empty());
+    assert_eq!(res.checkpoint.size, 600);
+    assert_eq!(res.checkpoint.root.len(), 64);
+    assert!(
+        res.checkpoint
+            .root
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    );
+    assert!(res.checkpoint.signature.starts_with("\u{2014} "));
+    assert!(!res.checkpoint.signature.ends_with('\n'));
+    assert_eq!(res.verifier, VERIFIER_VERSION);
+    assert_eq!(res.verified_at_ns, ts);
+
+    let bytes = res.to_canonical_json().unwrap();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    // Exact JCS key order, no whitespace around punctuation
+    let expected = format!(
+        r#"{{"checkpoint":{{"root":{},"signature":{},"size":600}},"consistent":true,"findings":[],"verified_at_ns":{ts},"verifier":{}}}"#,
+        serde_json::to_string(&res.checkpoint.root).unwrap(),
+        serde_json::to_string(&res.checkpoint.signature).unwrap(),
+        serde_json::to_string(VERIFIER_VERSION).unwrap(),
+    );
+    assert_eq!(text, expected);
+
+    // Exact 5 top-level keys, exact 3 checkpoint keys, realistic 2026 timestamp parses back as u64
+    let val: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let obj = val.as_object().unwrap();
+    let top_keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+    assert_eq!(
+        top_keys,
+        vec![
+            "checkpoint",
+            "consistent",
+            "findings",
+            "verified_at_ns",
+            "verifier"
+        ]
+    );
+    let cp_obj = obj["checkpoint"].as_object().unwrap();
+    let cp_keys: Vec<&str> = cp_obj.keys().map(String::as_str).collect();
+    assert_eq!(cp_keys, vec!["root", "signature", "size"]);
+    assert_eq!(obj["verified_at_ns"].as_u64(), Some(ts));
+
+    // is_usable fail-closed checks
+    let mut bad_consistent = res.clone();
+    bad_consistent.findings.push("root_mismatch\tbad".into());
+    assert!(!bad_consistent.is_usable());
+
+    let mut bad_flag = res.clone();
+    bad_flag.consistent = false;
+    assert!(!bad_flag.is_usable());
+
+    let contradictory = VerifyResult {
+        checkpoint: VerifyResultCheckpoint {
+            root: res.checkpoint.root.clone(),
+            signature: res.checkpoint.signature.clone(),
+            size: 600,
+        },
+        consistent: true,
+        findings: vec!["tile_missing\ttile/0/000".into()],
+        verified_at_ns: ts,
+        verifier: VERIFIER_VERSION.into(),
+    };
+    assert!(!contradictory.is_usable());
+}
+
+#[test]
+fn unsigned_head_ahead_never_populates_signed_checkpoint_or_result() {
+    let dir = scratch("result-unsigned-head");
+    let mut log = FsLog::open(&dir, &golden_origin()).unwrap();
+    log.append(&[verdict("svc.a", 1), verdict("svc.a", 2)])
+        .unwrap();
+    log.sign_head(&golden_signer()).unwrap();
+    let signed_bytes = fs::read(dir.join("checkpoint")).unwrap();
+    let (signed_cp, signed_sig) = Verifier::from_vkey(&golden_signer().vkey())
+        .unwrap()
+        .open_with_signature(&signed_bytes)
+        .unwrap();
+    assert_eq!(signed_cp.size, 2);
+
+    // Append more records without signing: unsigned head is now 4, signed checkpoint stays 2.
+    log.append(&[verdict("svc.a", 3), verdict("svc.a", 4)])
+        .unwrap();
+    drop(log);
+
+    let report = verify(&DirSource(dir.clone()), &config(&golden_signer(), true)).unwrap();
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert_eq!(report.size, Some(4));
+    assert_eq!(
+        report.signed_checkpoint,
+        Some(SignedCheckpoint {
+            size: 2,
+            root: signed_cp.root,
+            signature: signed_sig.clone(),
+        })
+    );
+    let res = report
+        .result_object(VERIFIER_VERSION, 1_797_897_600_000_000_000)
+        .unwrap();
+    assert!(res.is_usable());
+    assert_eq!(res.checkpoint.size, 2);
+    assert_eq!(res.checkpoint.root, signed_cp.root.to_hex());
+    assert_eq!(res.checkpoint.signature, signed_sig);
+
+    // Log with ONLY an unsigned head and no signed checkpoint at all: signed_checkpoint is None.
+    let only_head = scratch("result-only-head");
+    let mut log2 = FsLog::open(&only_head, &golden_origin()).unwrap();
+    log2.append(&[verdict("svc.a", 1)]).unwrap();
+    drop(log2);
+    let report2 = verify(&DirSource(only_head), &config(&golden_signer(), true)).unwrap();
+    assert_eq!(report2.size, Some(1));
+    assert_eq!(report2.signed_checkpoint, None);
+    assert!(
+        report2
+            .result_object(VERIFIER_VERSION, 1_797_897_600_000_000_000)
+            .is_none()
+    );
+}
+
+#[test]
+fn non_finding_notes_gaps_and_conflicts_keep_result_consistent() {
+    let dir = record_log(
+        "result-non-findings",
+        &[
+            verdict("svc.a", 1),
+            verdict("svc.a", 3),
+            lost(1, Producer::R, "svc.a", 2, 2),
+            conflict(2, "svc.a", 3),
+        ],
+    );
+    // Remove `checkpoint` while leaving the single per-size checkpoint so signing_incomplete note fires
+    fs::remove_file(dir.join("checkpoint")).unwrap();
+    let report = verify(&DirSource(dir), &config(&golden_signer(), true)).unwrap();
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert_eq!(report.notes.len(), 1);
+    assert_eq!(report.recorded_gaps.len(), 1);
+    assert_eq!(report.conflicts.len(), 1);
+    let res = report
+        .result_object(VERIFIER_VERSION, 1_797_897_600_000_000_000)
+        .unwrap();
+    assert!(res.is_usable());
+    assert!(res.consistent);
+    assert!(res.findings.is_empty());
+    assert_eq!(res.checkpoint.size, 4);
+}
+
+#[test]
+fn write_result_and_cli_result_dir_and_dir_store() {
+    use upload::{DirStore, MemStore, ObjectStore, Uploader};
+
+    let vkey = format!("@{STORE}/golden.vkey");
+
+    // 1. Direct write_result into MemStore
+    let good = golden("res-mem-good");
+    let report = verify(&DirSource(good.clone()), &config(&golden_signer(), false)).unwrap();
+    let res = report
+        .result_object(VERIFIER_VERSION, 1_797_897_600_000_000_000)
+        .unwrap();
+    let mem = MemStore::new();
+    let key = write_result(&mem, &res).unwrap();
+    assert_eq!(key, "verify/600.json");
+    assert_eq!(
+        mem.get("verify/600.json").unwrap().unwrap(),
+        res.to_canonical_json().unwrap()
+    );
+
+    // 2. CLI --result-dir on consistent local log: exits 0, writes verify/600.json
+    let rdir_good = scratch("res-cli-good");
+    let (code, out, err) = binary(&[
+        "--skip-records",
+        "--vkey",
+        &vkey,
+        "--result-dir",
+        rdir_good.to_str().unwrap(),
+        good.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "err={err}");
+    assert_eq!(err, "");
+    assert_eq!(
+        out,
+        "consistent\tsize 600\nresult_written\tverify/600.json\n"
+    );
+    let written = fs::read(rdir_good.join("verify/600.json")).unwrap();
+    let parsed: VerifyResult = serde_json::from_slice(&written).unwrap();
+    assert!(parsed.is_usable());
+    assert_eq!(parsed.checkpoint.size, 600);
+    assert_eq!(parsed.verifier, VERIFIER_VERSION);
+    assert_eq!(written, parsed.to_canonical_json().unwrap());
+
+    // 3. CLI --result-dir on inconsistent log with valid signed checkpoint: exits 1, writes verify/<size>.json
+    let bad = golden("res-cli-bad");
+    fs::remove_file(bad.join("tile/0/001")).unwrap();
+    let rdir_bad = scratch("res-cli-bad-out");
+    let (code, out, err) = binary(&[
+        "--skip-records",
+        "--vkey",
+        &vkey,
+        "--result-dir",
+        rdir_bad.to_str().unwrap(),
+        bad.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 1, "err={err}");
+    assert_eq!(err, "");
+    assert!(out.contains("tile_missing\ttile/0/001"), "{out}");
+    assert!(out.contains("result_written\tverify/600.json\n"), "{out}");
+    let bad_written = fs::read(rdir_bad.join("verify/600.json")).unwrap();
+    let bad_parsed: VerifyResult = serde_json::from_slice(&bad_written).unwrap();
+    assert!(!bad_parsed.is_usable());
+    assert!(!bad_parsed.consistent);
+    assert_eq!(bad_parsed.checkpoint.size, 600);
+    assert_eq!(bad_parsed.findings.len(), 1);
+    assert!(bad_parsed.findings[0].starts_with("tile_missing\t"));
+
+    // 4. Missing or bad-signature checkpoint: writes NO verify/*.json, notes on stderr, exits 1
+    let no_cp = golden("res-cli-nocp");
+    fs::remove_file(no_cp.join("checkpoint")).unwrap();
+    fs::remove_dir_all(no_cp.join("checkpoints")).unwrap();
+    let rdir_nocp = scratch("res-cli-nocp-out");
+    let (code, out, err) = binary(&[
+        "--skip-records",
+        "--vkey",
+        &vkey,
+        "--result-dir",
+        rdir_nocp.to_str().unwrap(),
+        no_cp.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 1, "out={out}");
+    assert!(!out.contains("result_written"), "{out}");
+    assert!(err.contains("no verified signed checkpoint"), "{err}");
+    assert!(!rdir_nocp.join("verify").exists());
+
+    let bad_sig = golden("res-cli-badsig");
+    let mut cp_bytes = fs::read(bad_sig.join("checkpoint")).unwrap();
+    let sig_idx = cp_bytes.len() - 6;
+    cp_bytes[sig_idx] = if cp_bytes[sig_idx] == b'A' {
+        b'B'
+    } else {
+        b'A'
+    };
+    fs::write(bad_sig.join("checkpoint"), cp_bytes).unwrap();
+    fs::remove_dir_all(bad_sig.join("checkpoints")).unwrap();
+    let rdir_badsig = scratch("res-cli-badsig-out");
+    let (code, out, err) = binary(&[
+        "--skip-records",
+        "--vkey",
+        &vkey,
+        "--result-dir",
+        rdir_badsig.to_str().unwrap(),
+        bad_sig.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 1, "out={out}");
+    assert!(out.contains("checkpoint_signature\t"), "{out}");
+    assert!(!out.contains("result_written"), "{out}");
+    assert!(err.contains("no verified signed checkpoint"), "{err}");
+    assert!(!rdir_badsig.join("verify").exists());
+
+    // 5. --write-result on plain <log dir>: usage error exit 2
+    let (code, _, err) = binary(&[
+        "--skip-records",
+        "--vkey",
+        &vkey,
+        "--write-result",
+        good.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 2, "{err}");
+
+    // 6. --store dir: without --allow-dir-store: usage error exit 2
+    let store_dir = scratch("res-dirstore");
+    let store_arg = format!("dir:{}", store_dir.display());
+    let (code, _, err) = binary(&["--skip-records", "--vkey", &vkey, "--store", &store_arg]);
+    assert_eq!(code, 2, "{err}");
+
+    // 7. Mutually exclusive sources: <log dir> and --store together -> exit 2
+    let (code, _, _) = binary(&[
+        "--skip-records",
+        "--vkey",
+        &vkey,
+        "--store",
+        &store_arg,
+        "--allow-dir-store",
+        good.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 2);
+
+    // 8. --store dir:... --allow-dir-store --write-result (consistent, then inconsistent)
+    let store = DirStore::open(&store_dir).unwrap();
+    let rec_dir = record_log(
+        "res-dirstore-src",
+        &[verdict("svc.a", 1), verdict("svc.a", 2)],
+    );
+    Uploader {
+        store: &store,
+        dir: rec_dir.clone(),
+        verifier: Verifier::from_vkey(&golden_signer().vkey()).unwrap(),
+        origin: golden_origin(),
+        retry: Default::default(),
+    }
+    .upload()
+    .unwrap();
+    let (code, out, err) = binary(&[
+        "--vkey",
+        &vkey,
+        "--store",
+        &store_arg,
+        "--allow-dir-store",
+        "--write-result",
+    ]);
+    assert_eq!(code, 0, "out={out} err={err}");
+    assert_eq!(out, "consistent\tsize 2\nresult_written\tverify/2.json\n");
+    let stored = store.get("verify/2.json").unwrap().unwrap();
+    let stored_res: VerifyResult = serde_json::from_slice(&stored).unwrap();
+    assert!(stored_res.is_usable());
+    assert_eq!(stored_res.checkpoint.size, 2);
+    assert_eq!(stored, stored_res.to_canonical_json().unwrap());
+
+    // Corrupt a tile in the DirStore (as a new version) -> exits 1 and writes inconsistent verify/2.json
+    let mut bad_tile = store.get("tile/0/000.p/2").unwrap().unwrap();
+    bad_tile[0] ^= 1;
+    store.put("tile/0/000.p/2", &bad_tile).unwrap();
+    let (code, out, err) = binary(&[
+        "--vkey",
+        &vkey,
+        "--store",
+        &store_arg,
+        "--allow-dir-store",
+        "--write-result",
+    ]);
+    assert_eq!(code, 1, "out={out} err={err}");
+    assert!(out.contains("root_mismatch\t"), "{out}");
+    assert!(out.contains("result_written\tverify/2.json\n"), "{out}");
+    let stored2 = store.get("verify/2.json").unwrap().unwrap();
+    let stored_res2: VerifyResult = serde_json::from_slice(&stored2).unwrap();
+    assert!(!stored_res2.is_usable());
+    assert!(!stored_res2.consistent);
+    assert!(!stored_res2.findings.is_empty());
+    assert_eq!(store.versions("verify/2.json").unwrap().len(), 2);
+
+    // 9. CheckpointUnlisted: `checkpoints/<size>` missing while `checkpoint` is validly signed
+    // still captures the signature and writes an inconsistent verify result object.
+    let unlisted = golden("res-cli-unlisted");
+    fs::remove_file(unlisted.join("checkpoints/600")).unwrap();
+    let rdir_unlisted = scratch("res-cli-unlisted-out");
+    let (code, out, err) = binary(&[
+        "--skip-records",
+        "--vkey",
+        &vkey,
+        "--result-dir",
+        rdir_unlisted.to_str().unwrap(),
+        unlisted.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 1, "out={out} err={err}");
+    assert!(out.contains("checkpoint_unlisted\t"), "{out}");
+    assert!(out.contains("result_written\tverify/600.json\n"), "{out}");
+    let unlisted_res: VerifyResult =
+        serde_json::from_slice(&fs::read(rdir_unlisted.join("verify/600.json")).unwrap()).unwrap();
+    assert!(!unlisted_res.is_usable());
+    assert!(!unlisted_res.consistent);
+    assert_eq!(unlisted_res.checkpoint.size, 600);
+    assert!(unlisted_res.checkpoint.signature.starts_with("\u{2014} "));
+    assert!(
+        unlisted_res
+            .findings
+            .iter()
+            .any(|f| f.starts_with("checkpoint_unlisted\t"))
+    );
+
+    // 10. Combining --write-result and --result-dir writes both and emits one result_written line
+    let rdir_both = scratch("res-cli-both-out");
+    let (code, out, err) = binary(&[
+        "--vkey",
+        &vkey,
+        "--store",
+        &store_arg,
+        "--allow-dir-store",
+        "--write-result",
+        "--result-dir",
+        rdir_both.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 1, "out={out} err={err}");
+    assert_eq!(
+        out.lines()
+            .filter(|l| *l == "result_written\tverify/2.json")
+            .count(),
+        1,
+        "{out}"
+    );
+    assert_eq!(
+        fs::read(rdir_both.join("verify/2.json")).unwrap(),
+        store.get("verify/2.json").unwrap().unwrap()
+    );
+
+    // 11. Write failure (result-dir points to a regular file) -> exit 2
+    let blocker = scratch("res-write-fail").join("not-a-dir");
+    fs::write(&blocker, b"file").unwrap();
+    let (code, out, err) = binary(&[
+        "--skip-records",
+        "--vkey",
+        &vkey,
+        "--result-dir",
+        blocker.to_str().unwrap(),
+        good.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 2, "out={out} err={err}");
+    assert!(err.contains("write result"), "{err}");
+    assert_eq!(out, "");
 }
