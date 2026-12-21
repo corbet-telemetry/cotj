@@ -116,7 +116,7 @@ fn kinds_and_producers() {
         ("evidence_lost", &[Writer, R]),
         ("evidence_lost_gap", &[Writer]),
         ("conflict", &[Writer]),
-        ("episode_sealed", &[R]),
+        ("episode_sealed", &[R, V]),
     ];
     let all = [R, Q, L, N, P, Decide, Writer, V];
     for (name, ok) in allowed {

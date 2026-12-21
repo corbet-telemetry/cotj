@@ -485,7 +485,7 @@ pub struct EvidenceLost {
     pub found_at_ns: Nanos,
 }
 
-/// Kind `episode_sealed` (from r).
+/// Kind `episode_sealed` (from r or v).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EpisodeSealed {
     /// The first record index of the episode.
@@ -553,7 +553,7 @@ impl Body {
     pub fn allowed_producers(&self) -> &'static [Producer] {
         match self {
             Body::Verdict(_) => &[Producer::R, Producer::V],
-            Body::EpisodeSealed(_) => &[Producer::R],
+            Body::EpisodeSealed(_) => &[Producer::R, Producer::V],
             Body::RulesInForce(_) => &[Producer::P],
             Body::Alert(_) => &[Producer::N],
             Body::Level(_) => &[Producer::Q, Producer::L],

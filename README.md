@@ -31,7 +31,7 @@ Not stated in the letter table. A fixture is recorded input with the expected ou
 
 | Slice | State |
 |---|---|
-| J1 | `journal`: the records (cut 1.1 and 1.2) in RFC 8785 canonical JSON, the RFC 6962 Merkle tree, inclusion and consistency proofs. |
+| J1 | `journal`: the records (cut 1.1 and 1.2) in RFC 8785 canonical JSON, the RFC 6962 Merkle tree, inclusion and consistency proofs. `episode_sealed` may come from `r` or `v`. |
 | J2 | `journal::tile` (C2SP tlog-tiles names, tile and entry-bundle contents, which tiles a growing tree needs), `journal::note` (C2SP checkpoint text, signed notes with Ed25519), and `store` (the log on a filesystem: entry bundles, then tiles, then the unsigned durable head, then signed checkpoints from that head). |
 
 | J3 | `verify` (a library, and the command `cotj verify` of the crate `cotj`): takes the size and root from the newest signed checkpoint or the durable head, rebuilds the tree from the level 0 tiles, checks every entry bundle, every other tile and every older checkpoint against it, and checks producer sequences. Tiles or bundles beyond what any checkpoint or the head covers are refused too. Sequence numbers start at 1 per (producer, service); gaps declared by `evidence_lost` records are listed and keep the log consistent, and `conflict` records are listed. Reasons are stable strings (`verify::Reason::as_str`); exit 0 consistent, 1 inconsistent, 2 unreadable. |
