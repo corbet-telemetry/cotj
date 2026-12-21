@@ -161,6 +161,173 @@ fn appended(o: &Outcome) -> u64 {
     }
 }
 
+// ---- the checkpoint signing gap (review K2) ----
+
+/// The one `evidence_lost` record about a signing outage, checked field by field.
+fn signing_gap_record(intake: &Intake) -> Record {
+    let recs = parsed(intake);
+    let found: Vec<&Record> = recs
+        .iter()
+        .filter(|r| {
+            matches!(&r.body, Body::EvidenceLost(l) if l.lost.store.as_str() == "checkpoint_signing")
+        })
+        .collect();
+    assert_eq!(found.len(), 1, "signing-gap records: {recs:?}");
+    found[0].clone()
+}
+
+#[test]
+fn record_signing_gap_appends_a_writer_evidence_lost_record_verify_accepts() {
+    let dir = scratch("signing-gap");
+    let mut intake = open(&dir, at(0));
+    intake.append(&[&svc(1), &svc(2)], at(1)).unwrap();
+    let head_root = intake.log().head().unwrap().root;
+    let from_ns = at(1).wall_ns;
+    let index = intake
+        .record_signing_gap(
+            from_ns,
+            head_root,
+            "checkpoint signing gap exceeded bound",
+            at(11),
+        )
+        .unwrap();
+    assert_eq!(index, 2, "the signing-gap record is leaf 2");
+    let rec = signing_gap_record(&intake);
+    assert_eq!(rec.producer, Producer::Writer);
+    assert_eq!(rec.producer_seq.get(), 1, "the writer's first own number");
+    assert_eq!(rec.service.as_str(), WRITER_SERVICE);
+    let Body::EvidenceLost(lost) = &rec.body else {
+        panic!("{:?}", rec.body)
+    };
+    assert_eq!(lost.lost.store.as_str(), "checkpoint_signing");
+    assert_eq!(lost.lost.from_ns, Some(Nanos(from_ns)));
+    assert_eq!(lost.lost.to_ns, Some(Nanos(at(11).wall_ns)));
+    assert_eq!(lost.lost.hash, Hex32(head_root));
+    assert_eq!(
+        lost.gap, None,
+        "a signing gap silences no producer sequence"
+    );
+    assert_eq!(lost.found_at_ns, Nanos(at(11).wall_ns));
+    assert_eq!(lost.why.as_str(), "checkpoint signing gap exceeded bound");
+    // the original records are untouched and in place
+    assert_eq!(entries(&intake)[..2], [svc(1), svc(2)]);
+    let r = verified(&intake, &dir);
+    assert!(r.findings.is_empty(), "{:?}", r.findings);
+    assert!(
+        r.recorded_gaps.is_empty(),
+        "no producer sequence gap is recorded: {:?}",
+        r.recorded_gaps
+    );
+    assert_eq!(r.size, Some(3));
+}
+
+#[test]
+fn a_signing_gap_record_survives_restart_without_a_writer_sequence_gap() {
+    let dir = scratch("signing-gap-restart");
+    let mut intake = open(&dir, at(0));
+    intake.append(&[&svc(1)], at(1)).unwrap();
+    let head_root = intake.log().head().unwrap().root;
+    assert_eq!(
+        intake
+            .record_signing_gap(at(1).wall_ns, head_root, "outage", at(2))
+            .unwrap(),
+        1
+    );
+    drop(intake);
+
+    // Reopened: the writer's numbering carries on at 2 — no gap, no repeat — and a
+    // second outage record takes the next leaf.
+    let mut intake = open(&dir, at(100));
+    assert!(
+        intake.pending_gaps().is_empty(),
+        "the signing-gap record opens no producer gap: {:?}",
+        intake.pending_gaps()
+    );
+    let head_root = intake.log().head().unwrap().root;
+    let second = intake
+        .record_signing_gap(at(100).wall_ns, head_root, "outage again", at(101))
+        .unwrap();
+    assert_eq!(second, 2);
+    let recs = parsed(&intake);
+    assert_eq!(recs.len(), 3);
+    assert_eq!(recs[2].producer_seq.get(), 2, "writer seq carries on");
+    let r = verified(&intake, &dir);
+    assert!(r.findings.is_empty(), "{:?}", r.findings);
+    assert!(r.recorded_gaps.is_empty(), "{:?}", r.recorded_gaps);
+    assert_eq!(r.size, Some(3));
+}
+
+#[test]
+fn record_signing_gap_clamps_a_backwards_wall_clock_reading() {
+    let dir = scratch("signing-gap-clamp");
+    let mut intake = open(&dir, at(0));
+    intake.append(&[&svc(1)], at(1)).unwrap();
+    let head_root = intake.log().head().unwrap().root;
+    // The outage start was read from a wall clock that has since stepped backwards.
+    let index = intake
+        .record_signing_gap(
+            at(1).wall_ns + 5_000_000_000,
+            head_root,
+            "skewed clock",
+            at(2),
+        )
+        .unwrap();
+    assert_eq!(index, 1);
+    let rec = signing_gap_record(&intake);
+    let Body::EvidenceLost(lost) = &rec.body else {
+        panic!("{:?}", rec.body)
+    };
+    assert_eq!(
+        lost.lost.from_ns,
+        Some(Nanos(at(2).wall_ns)),
+        "from_ns is clamped to now"
+    );
+    assert_eq!(lost.lost.to_ns, Some(Nanos(at(2).wall_ns)));
+    assert_eq!(lost.lost.hash, Hex32(head_root));
+    // still a canonical, verify-clean record
+    rec.canonical_bytes().unwrap();
+    let r = verified(&intake, &dir);
+    assert!(r.findings.is_empty(), "{:?}", r.findings);
+    assert!(r.recorded_gaps.is_empty(), "{:?}", r.recorded_gaps);
+}
+
+#[test]
+fn a_failed_signing_gap_write_rolls_the_writer_state_back() {
+    // The same rollback discipline as append/tick: a write that stops halfway must
+    // not advance `writer_seq` in memory past what the log holds.
+    let dir = scratch("signing-gap-fault");
+    let mut intake = open(&dir, at(0));
+    intake.append(&[&svc(1)], at(1)).unwrap();
+    let head_root = intake.log().head().unwrap().root;
+    intake.inject_fault(store::Fault {
+        target: store::Target::File(0),
+        point: store::Point::MidTmp,
+    });
+    let err = intake
+        .record_signing_gap(at(1).wall_ns, head_root, "outage", at(2))
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            intake::IntakeError::Store(store::StoreError::Injected(_))
+        ),
+        "{err:?}"
+    );
+    // The state was rebuilt from the log: the retry (fault spent) takes writer
+    // seq 1 at the same next leaf — no hole, no repeat.
+    let index = intake
+        .record_signing_gap(at(1).wall_ns, head_root, "outage", at(3))
+        .unwrap();
+    assert_eq!(index, 1);
+    let recs = parsed(&intake);
+    assert_eq!(recs.len(), 2);
+    assert_eq!(recs[1].producer, Producer::Writer);
+    assert_eq!(recs[1].producer_seq.get(), 1);
+    let r = verified(&intake, &dir);
+    assert!(r.findings.is_empty(), "{:?}", r.findings);
+    assert!(r.recorded_gaps.is_empty(), "{:?}", r.recorded_gaps);
+}
+
 // ---- the core, driven directly ----
 
 #[test]

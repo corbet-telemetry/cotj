@@ -343,6 +343,60 @@ impl Intake {
         })
     }
 
+    /// Record a signing outage as one writer-owned `evidence_lost` record and return its leaf
+    /// index.
+    ///
+    /// The record's `lost` reference names store `checkpoint_signing`, the wall-clock span
+    /// [`from_ns`, `now.wall_ns`] during which newly appended records stayed unsigned, and the
+    /// unsigned head's root as its hash. `from_ns` beyond `now.wall_ns` (a backwards wall-clock
+    /// adjustment) is clamped to `now.wall_ns`, so the reference never violates the
+    /// `from_ns <= to_ns` rule. `gap` is `None`: this is a signing-availability gap, not a
+    /// producer sequence gap, so no producer sequence is silenced by it.
+    ///
+    /// The record is staged and appended with the same rollback discipline as
+    /// [`Intake::tick`] and [`Intake::append_batch`]: a failed write rebuilds the state from
+    /// the log, so `writer_seq` never advances past what is durable.
+    pub fn record_signing_gap(
+        &mut self,
+        from_ns: u64,
+        head_root: Hash,
+        why: &str,
+        now: Moment,
+    ) -> Result<u64, IntakeError> {
+        self.guarded(now, |me| {
+            me.record_signing_gap_inner(from_ns, head_root, why, now)
+        })
+    }
+
+    fn record_signing_gap_inner(
+        &mut self,
+        from_ns: u64,
+        head_root: Hash,
+        why: &str,
+        now: Moment,
+    ) -> Result<u64, IntakeError> {
+        let base = self.log.tree().size();
+        let mut staged = Vec::new();
+        let index = self.stage_own(
+            Body::EvidenceLost(EvidenceLost {
+                lost: Ref {
+                    store: Ident::new("checkpoint_signing")?,
+                    from_ns: Some(Nanos(from_ns.min(now.wall_ns))),
+                    to_ns: Some(Nanos(now.wall_ns)),
+                    hash: Hex32(head_root),
+                },
+                gap: None,
+                why: Text::new(why)?,
+                found_at_ns: Nanos(now.wall_ns),
+            }),
+            now,
+            base,
+            &mut staged,
+        )?;
+        self.commit(staged)?;
+        Ok(index)
+    }
+
     /// Record every pending gap whose window has ended as `evidence_lost`. Returns how many gaps
     /// were recorded.
     pub fn tick(&mut self, now: Moment) -> Result<usize, IntakeError> {

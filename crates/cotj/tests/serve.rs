@@ -22,7 +22,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use upload::{DirStore, FailAfter, ObjectStore};
-use verify::{Config as VerifyConfig, ObjectSource, verify};
+use verify::{Config as VerifyConfig, DirSource, ObjectSource, verify};
 
 const SECRET_SENTINEL: &str = "SENTINEL-S3-SECRET-DO-NOT-PRINT";
 
@@ -1510,6 +1510,146 @@ fn peer_group_writer_and_malformed_specs_exit_2_at_startup() {
         assert_eq!(code, 2, "{bad}: {err}");
         assert!(err.contains("--peer-group"), "{bad}: {err}");
     }
+}
+
+#[test]
+fn a_signing_gap_past_the_bound_is_recorded_once_and_signed_after_recovery() {
+    // Review K2 end to end: a refusing (`command:` exit 1) signer leaves the
+    // appended record unsigned; past `--signing-gap-bound 1` the writer appends
+    // ONE `evidence_lost` record (store `checkpoint_signing`, producer `writer`)
+    // and says so once; when the signer recovers, a signed checkpoint covers
+    // both the original record and that record.
+    let base = scratch("serve-signing-gap");
+    let signdir = base.join("signer");
+    fs::create_dir_all(&signdir).unwrap();
+    let seed = base.join("seed");
+    write_0600(&seed, &fixture_seed());
+    let prog = pure_python_ed25519_signer(&signdir, &seed, false);
+    fs::write(signdir.join("mode"), "sealed").unwrap();
+    let spec = program_invocation(&prog);
+    let store_dir = base.join("store");
+    let vkey_file = base.join("vkey");
+    write_0600(&vkey_file, fixture_signer().vkey().as_bytes());
+    let args = serve_args(
+        &base,
+        &spec,
+        &[
+            "--vkey",
+            &format!("@{}", vkey_file.display()),
+            "--signing-gap-bound",
+            "1",
+        ],
+        Some(&store_dir),
+    );
+    let socket = PathBuf::from(&args[args.iter().position(|a| a == "--socket").unwrap() + 1]);
+    let mut srv = spawn_serve(&args, &[]);
+    srv.wait_for_socket();
+    let ans = append_once(&socket, &[verdict("svc.a", 1, "first")]);
+    assert_eq!(ans["results"][0]["status"], "appended", "{ans}");
+    srv.wait_line("signing_gap_recorded", Duration::from_secs(60));
+
+    // Let several more refusing intervals pass: the record is appended once only.
+    // (The float-written mode file untouched, the signer keeps refusing.)
+    let calls_before =
+        fs::read_to_string(signdir.join("mode.calls")).map_or(0, |t| t.lines().count());
+    wait_signer_calls(&signdir, calls_before + 3, Duration::from_secs(60));
+
+    srv.kill("-TERM");
+    let (lines, code) = srv.finish();
+    assert_eq!(code, 0);
+    let recorded: Vec<&String> = lines
+        .iter()
+        .filter(|l| l.contains("signing_gap_recorded"))
+        .collect();
+    assert_eq!(
+        recorded.len(),
+        1,
+        "exactly one signing_gap_recorded: {lines:?}"
+    );
+    assert!(
+        recorded[0].contains("index 1") && recorded[0].contains("head_size 1"),
+        "the line names the record and the unsigned head: {}",
+        recorded[0]
+    );
+    assert!(
+        !lines.iter().any(|l| l.contains("signing_gap_error")),
+        "no signing_gap_error: {lines:?}"
+    );
+    assert_no_secrets(&lines);
+
+    // The log on disk: the unsigned durable head covers both records, and the
+    // second is the writer's `evidence_lost` about checkpoint signing. Verify
+    // over the unsigned head is consistent (brief step: inspect the log) with
+    // no recorded producer gap and no findings.
+    let log_dir = base.join("log");
+    let read_only = store::FsLog::open_read_only(&log_dir, &origin_line()).unwrap();
+    let mut entries: Vec<Vec<u8>> = Vec::new();
+    read_only
+        .for_each_entry(|_, e| entries.push(e.to_vec()))
+        .unwrap();
+    assert_eq!(entries.len(), 2, "original record + signing-gap record");
+    let gap_record = Record::parse(&entries[1]).unwrap();
+    assert_eq!(gap_record.producer, Producer::Writer);
+    let Body::EvidenceLost(lost) = &gap_record.body else {
+        panic!("entry 1 is {:?}", gap_record.body)
+    };
+    assert_eq!(lost.lost.store.as_str(), "checkpoint_signing");
+    assert_eq!(lost.gap, None);
+    assert_eq!(lost.why.as_str(), "checkpoint signing gap exceeded bound");
+    let head_report = verify(
+        &DirSource(log_dir.clone()),
+        &VerifyConfig {
+            origin: origin_line(),
+            verifier: verifier(),
+            check_records: true,
+        },
+    )
+    .unwrap();
+    // The log has no signed checkpoint yet, so verify's only finding is the
+    // missing checkpoint; the head itself (size 2) rebuilds cleanly and no
+    // sequence finding names the signing-gap record.
+    assert!(
+        head_report
+            .findings
+            .iter()
+            .all(|f| f.reason == verify::Reason::CheckpointMissing),
+        "only checkpoint-missing on the unsigned head: {:?}",
+        head_report.findings
+    );
+    assert!(
+        head_report.recorded_gaps.is_empty(),
+        "no producer gap recorded: {:?}",
+        head_report.recorded_gaps
+    );
+    assert_eq!(head_report.size, Some(2));
+
+    // Restart with a working signer: one signed checkpoint covers both records
+    // and uploads cleanly; the store verifies consistent at size 2.
+    fs::write(signdir.join("mode"), "ok").unwrap();
+    let mut args2 = serve_args(
+        &base,
+        &spec,
+        &[
+            "--vkey",
+            &format!("@{}", vkey_file.display()),
+            "--signing-gap-bound",
+            "1",
+        ],
+        Some(&store_dir),
+    );
+    let pos = args2.iter().position(|a| a == "--socket").unwrap();
+    args2[pos + 1] = sock_scratch("serve-signing-gap-restart")
+        .join("s")
+        .to_string_lossy()
+        .into_owned();
+    let mut srv2 = spawn_serve(&args2, &[]);
+    srv2.wait_for_socket();
+    let _note = wait_checkpoint(&store_dir);
+    assert_store_holds(&store_dir, 2);
+    srv2.kill("-TERM");
+    let (lines2, code2) = srv2.finish();
+    assert_eq!(code2, 0);
+    assert_no_secrets(&lines2);
 }
 
 #[test]

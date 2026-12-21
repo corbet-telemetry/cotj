@@ -21,7 +21,7 @@
 //! variables `cotj verify --s3` reads) or a 0600 file path given as an argument (see
 //! [`crate::secret`]); never from the command line, never printed.
 
-use crate::limits::{GAP_TICK, INTERVAL_DEFAULT, VKEY_MAX_BYTES};
+use crate::limits::{GAP_TICK, INTERVAL_DEFAULT, SIGNING_GAP_BOUND_DEFAULT, VKEY_MAX_BYTES};
 use crate::signer::SignerSpec;
 use intake::peer::PeerPolicy;
 use intake::server::Server;
@@ -38,7 +38,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use store::FsLog;
 use upload::{DirStore, ObjectStore, S3Config, S3Store, UploadError, Uploaded, Uploader};
 
-pub const SERVE_USAGE: &str = "usage: cotj serve --dir <log dir> --socket <path> --origin <origin> --env <environment> [--signer <spec>] [--vkey <vkey|@file>] [--interval <seconds>] [--retry-window <seconds>] [--peer-group <gid>=<producer[,producer...]> ...] [--allow-fixture-signer] [--s3 <endpoint> --bucket <bucket> [--prefix <p>] [--region <r>] | --store dir:<directory> --allow-dir-store]";
+pub const SERVE_USAGE: &str = "usage: cotj serve --dir <log dir> --socket <path> --origin <origin> --env <environment> [--signer <spec>] [--vkey <vkey|@file>] [--interval <seconds>] [--retry-window <seconds>] [--signing-gap-bound <seconds>] [--peer-group <gid>=<producer[,producer...]> ...] [--allow-fixture-signer] [--s3 <endpoint> --bucket <bucket> [--prefix <p>] [--region <r>] | --store dir:<directory> --allow-dir-store]";
 pub const UPLOAD_USAGE: &str = "usage: cotj upload --dir <log dir> --origin <origin> --vkey <vkey|@file> (--s3 <endpoint> --bucket <bucket> [--prefix <p>] [--region <r>] | --store dir:<directory> --allow-dir-store)";
 
 /// Default producer retry window when `--retry-window` is not given, in seconds.
@@ -145,6 +145,54 @@ enum SignerState {
     Refused,
 }
 
+/// Tracks one continuous signing outage: newly appended records staying unsigned.
+///
+/// Pure state machine over injected monotonic and wall readings (no clock reads, no
+/// sleeps), so the bound logic is unit-testable without timing. One outage records
+/// at most one `evidence_lost` record: once [`SigningGapTracker::mark_recorded`]
+/// has been called, further observations in the same outage return `None` until
+/// [`SigningGapTracker::observe_caught_up`] resets the tracker.
+#[derive(Default)]
+struct SigningGapTracker {
+    /// (monotonic reading, wall `wall_ns` at first observation) when the unsigned
+    /// head was first seen unsigned in this outage.
+    since: Option<(Duration, u64)>,
+    /// Whether this outage has already had its `evidence_lost` record appended.
+    recorded: bool,
+}
+
+impl SigningGapTracker {
+    /// Observe an unsigned head at monotonic `mono` / wall `wall_ns`. Returns
+    /// `Some(since_wall_ns)` exactly when the outage has lasted at least `bound`
+    /// and has not been recorded yet; the caller then appends the record and calls
+    /// [`SigningGapTracker::mark_recorded`] on success. A zero `bound` disables
+    /// recording and always returns `None`.
+    fn observe_unsigned(&mut self, mono: Duration, wall_ns: u64, bound: Duration) -> Option<u64> {
+        let since = *self.since.get_or_insert((mono, wall_ns));
+        // `Duration::saturating_sub` is the saturating elapsed time (in this
+        // toolchain `Duration` has no `saturating_duration_since`, which is an
+        // `Instant` method); a backwards reading counts as zero elapsed.
+        if !bound.is_zero() && !self.recorded && mono.saturating_sub(since.0) >= bound {
+            Some(since.1)
+        } else {
+            None
+        }
+    }
+
+    /// Mark this outage's `evidence_lost` record as appended, so later cycles in
+    /// the same outage do not append another.
+    fn mark_recorded(&mut self) {
+        self.recorded = true;
+    }
+
+    /// The head is caught up (nothing unsigned, or a signed checkpoint just
+    /// covered it): forget this outage so the next one starts a fresh timer.
+    fn observe_caught_up(&mut self) {
+        self.since = None;
+        self.recorded = false;
+    }
+}
+
 fn state_word(s: SignerState) -> &'static str {
     match s {
         SignerState::None => "none",
@@ -228,6 +276,10 @@ pub struct ServeArgs {
     pub interval: Duration,
     /// Producer retry window.
     pub retry_window: Duration,
+    /// Signing-gap bound: how long newly appended records may stay unsigned before
+    /// the writer appends one `evidence_lost` record about the signing outage
+    /// (`Duration::ZERO` disables recording).
+    pub signing_gap_bound: Duration,
     /// `--allow-fixture-signer`.
     pub allow_fixture: bool,
     /// `--s3` endpoint.
@@ -310,6 +362,7 @@ fn parse_serve(args: &[String]) -> Result<ServeArgs, String> {
     let mut vkey_spec = None;
     let mut interval_secs: Option<u64> = None;
     let mut retry_secs: Option<u64> = None;
+    let mut signing_gap_secs: Option<u64> = None;
     let mut allow_fixture = false;
     let mut s3_endpoint = None;
     let mut bucket = None;
@@ -329,6 +382,9 @@ fn parse_serve(args: &[String]) -> Result<ServeArgs, String> {
             "--vkey" => vkey_spec = it.next(),
             "--interval" => interval_secs = parse_u64_flag(&mut it, "--interval")?,
             "--retry-window" => retry_secs = parse_u64_flag(&mut it, "--retry-window")?,
+            "--signing-gap-bound" => {
+                signing_gap_secs = parse_u64_flag(&mut it, "--signing-gap-bound")?
+            }
             "--allow-fixture-signer" => allow_fixture = true,
             "--s3" => s3_endpoint = it.next(),
             "--bucket" => bucket = it.next(),
@@ -369,6 +425,9 @@ fn parse_serve(args: &[String]) -> Result<ServeArgs, String> {
         vkey_spec,
         interval: Duration::from_secs(interval_secs.unwrap_or(INTERVAL_DEFAULT.as_secs())),
         retry_window: Duration::from_secs(retry_secs.unwrap_or(RETRY_WINDOW_DEFAULT_SECS)),
+        signing_gap_bound: Duration::from_secs(
+            signing_gap_secs.unwrap_or(SIGNING_GAP_BOUND_DEFAULT.as_secs()),
+        ),
         allow_fixture,
         s3_endpoint,
         bucket,
@@ -621,6 +680,9 @@ fn run_serve_inner(
     let mut upload_pending = store.is_some();
     // The reason of the upload failure last reported (None = the last pass was fine).
     let mut upload_failure: Option<String> = None;
+    // One continuous signing outage at most, so `serve` records one
+    // `evidence_lost` record per outage (see `SigningGapTracker`).
+    let mut signing_gap = SigningGapTracker::default();
 
     // One cycle: snapshot (head, signed) under the lock; sign+verify outside it;
     // publish under the lock; then, whenever the store may be behind, one upload pass
@@ -660,9 +722,9 @@ fn run_serve_inner(
                             }
                             Err(e) => Err(e),
                         };
-                        let (now, reason) = match outcome {
-                            Ok(()) => (SignerState::Healthy, None),
-                            Err(e) => (SignerState::Refused, Some(e)),
+                        let (now, reason, signing_ok) = match outcome {
+                            Ok(()) => (SignerState::Healthy, None, true),
+                            Err(e) => (SignerState::Refused, Some(e), false),
                         };
                         if now != state || reason != refusal_reported {
                             state = now;
@@ -684,8 +746,77 @@ fn run_serve_inner(
                             );
                             let _ = out.flush();
                         }
+                        if signing_ok {
+                            signing_gap.observe_caught_up();
+                        } else {
+                            let now = now_moment(started);
+                            if let Some(from_ns) = signing_gap.observe_unsigned(
+                                now.mono,
+                                now.wall_ns,
+                                cfg.signing_gap_bound,
+                            ) {
+                                let result = {
+                                    let mut g = lock(&shared);
+                                    g.record_signing_gap(
+                                        from_ns,
+                                        head_root,
+                                        "checkpoint signing gap exceeded bound",
+                                        now,
+                                    )
+                                };
+                                match result {
+                                    Ok(index) => {
+                                        signing_gap.mark_recorded();
+                                        let _ = writeln!(
+                                            out,
+                                            "signing_gap_recorded\tindex {index} head_size {head_size}"
+                                        );
+                                    }
+                                    Err(e) => {
+                                        let _ = writeln!(out, "signing_gap_error\t{e}");
+                                    }
+                                }
+                                let _ = out.flush();
+                            }
+                        }
+                    } else {
+                        // No signer at all (`signer_state none`): records stay unsigned
+                        // just the same, so the same bound and one record apply.
+                        let now = now_moment(started);
+                        if let Some(from_ns) = signing_gap.observe_unsigned(
+                            now.mono,
+                            now.wall_ns,
+                            cfg.signing_gap_bound,
+                        ) {
+                            let result = {
+                                let mut g = lock(&shared);
+                                g.record_signing_gap(
+                                    from_ns,
+                                    head_root,
+                                    "checkpoint signing gap exceeded bound",
+                                    now,
+                                )
+                            };
+                            match result {
+                                Ok(index) => {
+                                    signing_gap.mark_recorded();
+                                    let _ = writeln!(
+                                        out,
+                                        "signing_gap_recorded\tindex {index} head_size {head_size}"
+                                    );
+                                }
+                                Err(e) => {
+                                    let _ = writeln!(out, "signing_gap_error\t{e}");
+                                }
+                            }
+                            let _ = out.flush();
+                        }
                     }
+                } else {
+                    signing_gap.observe_caught_up();
                 }
+            } else {
+                signing_gap.observe_caught_up();
             }
             // The upload pass needs a signed checkpoint on disk (the one the signer, or an
             // earlier run, published) and the log's key to read it back.
@@ -931,5 +1062,84 @@ pub fn run_upload_cli(
             secret_key,
         });
         run_upload(&cfg, &store, vkey, out, err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    fn secs(n: u64) -> Duration {
+        Duration::from_secs(n)
+    }
+
+    #[test]
+    fn below_the_bound_nothing_is_recorded() {
+        let mut t = SigningGapTracker::default();
+        assert_eq!(t.observe_unsigned(secs(0), 100, secs(10)), None);
+        assert_eq!(t.observe_unsigned(secs(9), 200, secs(10)), None);
+    }
+
+    #[test]
+    fn at_the_bound_it_fires_once_with_the_first_wall_reading() {
+        let mut t = SigningGapTracker::default();
+        assert_eq!(t.observe_unsigned(secs(5), 1_000, secs(10)), None);
+        // exactly at the bound: fires, carrying the wall reading from when the head
+        // first went unsigned, not the current one
+        assert_eq!(t.observe_unsigned(secs(15), 2_000, secs(10)), Some(1_000));
+        // until the caller marks it recorded, the condition still holds
+        assert_eq!(t.observe_unsigned(secs(16), 2_100, secs(10)), Some(1_000));
+        t.mark_recorded();
+        assert_eq!(t.observe_unsigned(secs(100), 9_999, secs(10)), None);
+    }
+
+    #[test]
+    fn after_caught_up_a_new_outage_starts_a_fresh_timer() {
+        let mut t = SigningGapTracker::default();
+        assert_eq!(t.observe_unsigned(secs(0), 100, secs(10)), None);
+        assert_eq!(t.observe_unsigned(secs(10), 200, secs(10)), Some(100));
+        t.mark_recorded();
+        t.observe_caught_up();
+        // a new outage: the timer restarts from the new first observation
+        assert_eq!(t.observe_unsigned(secs(50), 5_000, secs(10)), None);
+        assert_eq!(t.observe_unsigned(secs(59), 5_900, secs(10)), None);
+        assert_eq!(t.observe_unsigned(secs(60), 6_000, secs(10)), Some(5_000));
+    }
+
+    #[test]
+    fn a_zero_bound_never_fires() {
+        let mut t = SigningGapTracker::default();
+        assert_eq!(t.observe_unsigned(secs(0), 100, Duration::ZERO), None);
+        assert_eq!(t.observe_unsigned(secs(86_400), 100, Duration::ZERO), None);
+    }
+
+    #[test]
+    fn a_backwards_monotonic_reading_does_not_fire() {
+        let mut t = SigningGapTracker::default();
+        assert_eq!(t.observe_unsigned(secs(100), 100, secs(10)), None);
+        // saturating subtraction: a backwards step is an elapsed time of zero
+        assert_eq!(t.observe_unsigned(secs(50), 200, secs(10)), None);
+        assert_eq!(t.observe_unsigned(secs(110), 300, secs(10)), Some(100));
+    }
+
+    #[test]
+    fn signing_gap_bound_parses_and_defaults() {
+        let base = ["--dir", "d", "--socket", "s", "--origin", "o", "--env", "e"];
+        let args: Vec<String> = base.iter().map(|s| s.to_string()).collect();
+        let parsed = parse_serve(&args).unwrap();
+        assert_eq!(
+            parsed.signing_gap_bound,
+            crate::limits::SIGNING_GAP_BOUND_DEFAULT
+        );
+        let mut with_zero = args.clone();
+        with_zero.extend(["--signing-gap-bound".into(), "0".into()]);
+        assert_eq!(
+            parse_serve(&with_zero).unwrap().signing_gap_bound,
+            Duration::ZERO
+        );
+        let mut with_seven = args;
+        with_seven.extend(["--signing-gap-bound".into(), "7".into()]);
+        assert_eq!(parse_serve(&with_seven).unwrap().signing_gap_bound, secs(7));
     }
 }

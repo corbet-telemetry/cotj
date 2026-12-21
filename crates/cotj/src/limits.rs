@@ -31,6 +31,14 @@ pub const GAP_TICK: Duration = Duration::from_secs(1);
 /// off in well under a minute).
 pub const SIGNER_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Default signing-gap bound when `--signing-gap-bound` is not given.
+///
+/// Need: when the vault/signer stays unavailable while unsigned records accumulate
+/// beyond this duration, the writer appends one `evidence_lost` record documenting
+/// the signing outage (review K2). A stated parameter the operator can override via
+/// `--signing-gap-bound <seconds>` (0 disables recording).
+pub const SIGNING_GAP_BOUND_DEFAULT: Duration = Duration::from_secs(3600);
+
 /// The longest answer a `command:` signer may write to stdout, in bytes.
 ///
 /// Need: an Ed25519 signature is 64 bytes; anything longer is not a signature the signer
