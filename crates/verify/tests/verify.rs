@@ -1022,11 +1022,11 @@ fn verify_result_canonical_json_schema_and_usability() {
     // empty verifier string is refused
     assert!(
         report
-            .result_object("", 1_797_897_600_000_000_000)
+            .result_object("", Nanos(1_797_897_600_000_000_000))
             .is_none()
     );
 
-    let ts: u64 = 1_797_897_600_000_000_000;
+    let ts = Nanos(1_797_897_600_000_000_000);
     let res = report.result_object(VERIFIER_VERSION, ts).unwrap();
     assert!(res.is_usable());
     assert!(res.consistent);
@@ -1048,14 +1048,15 @@ fn verify_result_canonical_json_schema_and_usability() {
     let text = std::str::from_utf8(&bytes).unwrap();
     // Exact JCS key order, no whitespace around punctuation
     let expected = format!(
-        r#"{{"checkpoint":{{"root":{},"signature":{},"size":600}},"consistent":true,"findings":[],"verified_at_ns":{ts},"verifier":{}}}"#,
+        r#"{{"checkpoint":{{"root":{},"signature":{},"size":600}},"consistent":true,"findings":[],"verified_at_ns":"{}","verifier":{}}}"#,
         serde_json::to_string(&res.checkpoint.root).unwrap(),
         serde_json::to_string(&res.checkpoint.signature).unwrap(),
+        ts.0,
         serde_json::to_string(VERIFIER_VERSION).unwrap(),
     );
     assert_eq!(text, expected);
 
-    // Exact 5 top-level keys, exact 3 checkpoint keys, realistic 2026 timestamp parses back as u64
+    // Exact 5 top-level keys, exact 3 checkpoint keys, the timestamp as a decimal string
     let val: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     let obj = val.as_object().unwrap();
     let top_keys: Vec<&str> = obj.keys().map(String::as_str).collect();
@@ -1072,7 +1073,7 @@ fn verify_result_canonical_json_schema_and_usability() {
     let cp_obj = obj["checkpoint"].as_object().unwrap();
     let cp_keys: Vec<&str> = cp_obj.keys().map(String::as_str).collect();
     assert_eq!(cp_keys, vec!["root", "signature", "size"]);
-    assert_eq!(obj["verified_at_ns"].as_u64(), Some(ts));
+    assert_eq!(obj["verified_at_ns"].as_str(), Some("1797897600000000000"));
 
     // is_usable fail-closed checks
     let mut bad_consistent = res.clone();
@@ -1095,6 +1096,39 @@ fn verify_result_canonical_json_schema_and_usability() {
         verifier: VERIFIER_VERSION.into(),
     };
     assert!(!contradictory.is_usable());
+}
+
+/// A time in a result is a decimal string, so nanoseconds above 2^53 survive RFC 8785; a result
+/// written with the number held before is still read, and nothing else is.
+#[test]
+fn the_verification_time_is_written_as_a_string_and_read_as_either() {
+    let result = VerifyResult {
+        checkpoint: VerifyResultCheckpoint {
+            root: "d".repeat(64),
+            signature: "\u{2014} test AAAA".to_string(),
+            size: 1,
+        },
+        consistent: true,
+        findings: vec![],
+        verified_at_ns: Nanos(1_800_000_000_123_456_789),
+        verifier: VERIFIER_VERSION.into(),
+    };
+    let text = String::from_utf8(result.to_canonical_json().unwrap()).unwrap();
+    let time = r#""verified_at_ns":"1800000000123456789""#;
+    assert!(text.contains(time), "{text}");
+    assert_eq!(serde_json::from_str::<VerifyResult>(&text).unwrap(), result);
+
+    let read = |written: &str| {
+        let line = text.replace(time, &format!(r#""verified_at_ns":{written}"#));
+        serde_json::from_str::<VerifyResult>(&line).map(|r| r.verified_at_ns)
+    };
+    assert_eq!(
+        read("1800000000000000000").unwrap(),
+        Nanos(1_800_000_000_000_000_000)
+    );
+    for wrong in ["-1", "1.5", "null", r#""01""#, r#""1.5""#, r#""""#] {
+        assert!(read(wrong).is_err(), "{wrong}");
+    }
 }
 
 #[test]
@@ -1128,7 +1162,7 @@ fn unsigned_head_ahead_never_populates_signed_checkpoint_or_result() {
         })
     );
     let res = report
-        .result_object(VERIFIER_VERSION, 1_797_897_600_000_000_000)
+        .result_object(VERIFIER_VERSION, Nanos(1_797_897_600_000_000_000))
         .unwrap();
     assert!(res.is_usable());
     assert_eq!(res.checkpoint.size, 2);
@@ -1145,7 +1179,7 @@ fn unsigned_head_ahead_never_populates_signed_checkpoint_or_result() {
     assert_eq!(report2.signed_checkpoint, None);
     assert!(
         report2
-            .result_object(VERIFIER_VERSION, 1_797_897_600_000_000_000)
+            .result_object(VERIFIER_VERSION, Nanos(1_797_897_600_000_000_000))
             .is_none()
     );
 }
@@ -1169,7 +1203,7 @@ fn non_finding_notes_gaps_and_conflicts_keep_result_consistent() {
     assert_eq!(report.recorded_gaps.len(), 1);
     assert_eq!(report.conflicts.len(), 1);
     let res = report
-        .result_object(VERIFIER_VERSION, 1_797_897_600_000_000_000)
+        .result_object(VERIFIER_VERSION, Nanos(1_797_897_600_000_000_000))
         .unwrap();
     assert!(res.is_usable());
     assert!(res.consistent);
@@ -1187,7 +1221,7 @@ fn write_result_and_cli_result_dir_and_dir_store() {
     let good = golden("res-mem-good");
     let report = verify(&DirSource(good.clone()), &config(&golden_signer(), false)).unwrap();
     let res = report
-        .result_object(VERIFIER_VERSION, 1_797_897_600_000_000_000)
+        .result_object(VERIFIER_VERSION, Nanos(1_797_897_600_000_000_000))
         .unwrap();
     let mem = MemStore::new();
     let key = write_result(&mem, &res).unwrap();

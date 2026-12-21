@@ -12,7 +12,7 @@
 pub mod cli;
 
 use journal::note::{Checkpoint, NoteError, Verifier};
-use journal::record::{Body, Producer};
+use journal::record::{Body, Nanos, Producer};
 use journal::tile::{self, Kind, TILE_WIDTH, TileId};
 use journal::{Frontier, Hash, Record, leaf_hash};
 use std::collections::{BTreeMap, BTreeSet};
@@ -374,10 +374,27 @@ pub struct VerifyResult {
     pub consistent: bool,
     /// Findings formatted as `"<reason>\t<detail>"`; empty when consistent.
     pub findings: Vec<String>,
-    /// Verification timestamp in nanoseconds since the Unix epoch.
-    pub verified_at_ns: u64,
+    /// Verification timestamp in nanoseconds since the Unix epoch, written as a decimal string
+    /// (RFC 8785 would round a number above 2^53). The number written before is still read, until
+    /// the release after the first one that writes the string.
+    #[serde(deserialize_with = "nanos_or_number")]
+    pub verified_at_ns: Nanos,
     /// Non-empty identifier of the verifier that produced this result.
     pub verifier: String,
+}
+
+/// Reads a time written as a decimal string, or as the number the result held before.
+fn nanos_or_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Nanos, D::Error> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Written {
+        Number(u64),
+        Text(Nanos),
+    }
+    Ok(match serde::Deserialize::deserialize(d)? {
+        Written::Number(n) => Nanos(n),
+        Written::Text(t) => t,
+    })
 }
 
 impl VerifyResult {
@@ -447,7 +464,7 @@ impl Report {
     pub fn result_object(
         &self,
         verifier: impl Into<String>,
-        verified_at_ns: u64,
+        verified_at_ns: Nanos,
     ) -> Option<VerifyResult> {
         let verifier = verifier.into();
         if verifier.is_empty() {

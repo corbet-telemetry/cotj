@@ -23,6 +23,7 @@ use crate::{
     Config, DirSource, ObjectSource, VERIFIER_VERSION, VerifyResult, verify, write_result,
 };
 use journal::note::Verifier;
+use journal::record::Nanos;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -201,7 +202,7 @@ pub fn run(
     };
     let mut written_key: Option<String> = None;
     if do_write_result || result_dir.is_some() {
-        match report.result_object(VERIFIER_VERSION, now_ns()) {
+        match report.result_object(VERIFIER_VERSION, Nanos(now_ns())) {
             Some(res) => {
                 if do_write_result {
                     let put = match &target {

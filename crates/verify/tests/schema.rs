@@ -3,6 +3,7 @@
 
 #![allow(clippy::unwrap_used)]
 
+use journal::record::Nanos;
 use serde_json::Value;
 use verify::{VERIFIER_VERSION, VerifyResult, VerifyResultCheckpoint};
 
@@ -19,7 +20,7 @@ fn a_written_result_fits_the_committed_schema() {
             },
             consistent: findings.is_empty(),
             findings,
-            verified_at_ns: 1_800_000_000_000_000_000,
+            verified_at_ns: Nanos(1_800_000_000_123_456_789),
             verifier: VERIFIER_VERSION.to_string(),
         };
         let written: Value = serde_json::from_slice(&result.to_canonical_json().unwrap()).unwrap();
