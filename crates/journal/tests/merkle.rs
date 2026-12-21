@@ -14,7 +14,8 @@
 
 use ct_merkle::mem_backed_tree::MemoryBackedTree;
 use journal::{
-    Hash, ProofError, Tree, empty_root, leaf_hash, node_hash, verify_consistency, verify_inclusion,
+    Frontier, Hash, ProofError, Tree, empty_root, leaf_hash, node_hash, verify_consistency,
+    verify_inclusion,
 };
 use sha2::Sha256;
 
@@ -497,4 +498,55 @@ fn hash_hex_roundtrip() {
     assert_eq!(Hash::from_hex(&format!("g{}", "0".repeat(63))), None);
     assert_eq!(Hash::from_hex(&format!("{}g", "0".repeat(63))), None);
     assert_eq!(Hash::from_hex(&format!("0{}", "g".repeat(63))), None);
+}
+
+/// The streaming frontier folds to the same roots as `Tree` at every size, and hands back the
+/// tile-height subtree hashes in the same order `Tree::node` exposes them. Sizes run past two
+/// full tile heights (256 leaves each) so cascades at heights 8 and 16 both occur.
+#[test]
+fn the_frontier_folds_to_the_same_roots_and_nodes_as_the_tree() {
+    let mut tree = Tree::new();
+    let mut frontier = Frontier::new();
+    assert_eq!(frontier.root(), tree.root());
+    assert_eq!(frontier.root(), empty_root());
+    // Completed tile-height hashes, per height, in completion order.
+    let mut streamed: Vec<(u32, Hash)> = Vec::new();
+    for i in 0..600u64 {
+        let leaf = leaf_hash(format!("frontier-leaf-{i}").as_bytes());
+        tree.append_leaf_hash(leaf);
+        streamed.extend(frontier.append_leaf_hash(leaf));
+        assert_eq!(frontier.size(), tree.size(), "size after leaf {i}");
+        assert_eq!(frontier.root(), tree.root(), "root after leaf {}", i + 1);
+        assert_eq!(
+            frontier.root(),
+            tree.root_at(i + 1).unwrap(),
+            "root_at after leaf {}",
+            i + 1
+        );
+    }
+    for (height, _hash) in &streamed {
+        assert_eq!(height % 8, 0);
+        assert!(*height > 0);
+    }
+    // The streamed completions are exactly Tree's nodes at those heights, in order.
+    let mut level_next: std::collections::BTreeMap<u32, u64> = std::collections::BTreeMap::new();
+    for (height, hash) in &streamed {
+        let index = level_next.entry(*height).or_insert(0);
+        assert_eq!(
+            tree.node(*height, *index),
+            Some(*hash),
+            "height {height} index {index}"
+        );
+        *index += 1;
+    }
+    for (height, count) in &level_next {
+        assert_eq!(tree.node(*height, *count), None, "height {height}");
+    }
+    // The frontier retains O(log n) hashes: at most one per set bit of the size.
+    let bits = frontier.size().count_ones();
+    let retained = format!("{frontier:?}").matches("Hash(").count();
+    assert_eq!(
+        retained, bits as usize,
+        "frontier keeps one hash per set bit"
+    );
 }

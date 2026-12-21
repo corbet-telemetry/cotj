@@ -1437,3 +1437,210 @@ fn write_result_and_cli_result_dir_and_dir_store() {
     assert!(err.contains("write result"), "{err}");
     assert_eq!(out, "");
 }
+
+// ---- streamed verify: constant tree memory, exact sequence checks (slice 01) ----
+
+/// Peak resident set of this process (KiB, Linux `/proc`).
+fn peak_rss_kib() -> u64 {
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
+            return rest.split_whitespace().next().unwrap().parse().unwrap();
+        }
+    }
+    panic!("VmHWM not found in /proc/self/status");
+}
+
+/// Appends `count` records for producer r / `service`, numbers `from..from + count`, in
+/// batches (the test itself never holds the log), and signs at the end.
+fn big_record_log(name: &str, service: &str, count: u64) -> PathBuf {
+    let dir = scratch(name);
+    let mut log = FsLog::open(&dir, &golden_origin()).unwrap();
+    let mut seq = 1u64;
+    while seq <= count {
+        let take = (count + 1 - seq).min(2048);
+        let batch: Vec<Vec<u8>> = (seq..seq + take).map(|s| verdict(service, s)).collect();
+        log.append(&batch).unwrap();
+        seq += take;
+    }
+    log.sign_head(&golden_signer()).unwrap();
+    dir
+}
+
+/// A generated log of 200k records, and the same log grown to 500k, verify with records
+/// checked at both sizes: consistent, exit 0, and the verify pass's own peak-RSS growth
+/// stays under one bound that does not depend on the log size. (The bound is on the growth
+/// during `verify`, measured around the call; it must hold at both sizes.)
+#[test]
+fn a_large_log_verifies_in_bounded_memory_at_every_size() {
+    const BOUND_KIB: u64 = 64 * 1024;
+    const { assert!(cfg!(target_os = "linux")) }
+    let dir = big_record_log("stream-200k", "svc.big", 200_000);
+    for want in [200_000u64, 500_000] {
+        if want > 200_000 {
+            let mut log = FsLog::open(&dir, &golden_origin()).unwrap();
+            let mut seq = 200_001u64;
+            while seq <= want {
+                let take = (want + 1 - seq).min(2048);
+                let batch: Vec<Vec<u8>> =
+                    (seq..seq + take).map(|s| verdict("svc.big", s)).collect();
+                log.append(&batch).unwrap();
+                seq += take;
+            }
+            log.sign_head(&golden_signer()).unwrap();
+        }
+        let before = peak_rss_kib();
+        let report = verify(&DirSource(dir.clone()), &config(&golden_signer(), true)).unwrap();
+        let growth = peak_rss_kib().saturating_sub(before);
+        assert!(
+            report.findings.is_empty(),
+            "size {want}: {:?}",
+            report.findings
+        );
+        assert_eq!(report.exit_code(), 0, "size {want}");
+        assert_eq!(report.size, Some(want), "size {want}");
+        assert!(
+            growth < BOUND_KIB,
+            "size {want}: verify peak RSS grew by {growth} KiB, bound {BOUND_KIB} KiB"
+        );
+        // The opaque path over the same log stays consistent too.
+        let report = verify(&DirSource(dir.clone()), &config(&golden_signer(), false)).unwrap();
+        assert!(report.findings.is_empty(), "size {want} skip-records");
+    }
+}
+
+/// One interior hole and one duplicate sequence in a large generated log: the findings are
+/// exactly today's repeat (naming both leaf indices) and gap, in that order.
+#[test]
+fn a_large_log_with_a_hole_and_a_duplicate_reports_both_exactly() {
+    let hole = 150_001u64;
+    let dupe = 180_000u64;
+    let top = 200_000u64;
+    // Entries in order: sequences 1..=top except the hole, then the duplicate as the last
+    // entry. The duplicate's first copy is at leaf index dupe - 2 (the hole before it
+    // shifts everything after it down by one).
+    let dir = scratch("stream-hole-dupe");
+    let mut log = FsLog::open(&dir, &golden_origin()).unwrap();
+    let mut seq = 1u64;
+    loop {
+        let mut batch: Vec<Vec<u8>> = Vec::new();
+        for _ in 0..4096 {
+            if seq > top {
+                break;
+            }
+            if seq == hole {
+                seq += 1;
+                continue;
+            }
+            batch.push(verdict("svc.big", seq));
+            seq += 1;
+        }
+        let done = seq > top && batch.is_empty();
+        if !batch.is_empty() {
+            log.append(&batch).unwrap();
+        }
+        if done {
+            break;
+        }
+    }
+    log.append(&[verdict_saying_big(dupe)]).unwrap();
+    log.sign_head(&golden_signer()).unwrap();
+    let report = verify(&DirSource(dir.clone()), &config(&golden_signer(), true)).unwrap();
+    assert_eq!(
+        report.reasons(),
+        [ProducerSeqRepeat, ProducerSeqGap],
+        "{:?}",
+        report.findings
+    );
+    let first = dupe - 2;
+    let second = top - 1; // total entries - 1: top numbers, minus the hole, plus the dupe
+    assert_eq!(
+        report.findings[0].detail,
+        format!("producer r service \"svc.big\": sequence {dupe} at entries {first} and {second}")
+    );
+    assert_eq!(
+        report.findings[1].detail,
+        format!("producer r service \"svc.big\": 1 missing below {top}, first {hole}")
+    );
+}
+
+/// A verdict record for `svc.big` with another reason (the second copy of a duplicate).
+fn verdict_saying_big(seq: u64) -> Vec<u8> {
+    rec(
+        Producer::R,
+        "svc.big",
+        seq,
+        Body::Verdict(Verdict {
+            from: None,
+            to: VerdictWord::Healthy,
+            reason: Text::new("steady again").unwrap(),
+            generation: Hex32(Hash([2; 32])),
+        }),
+    )
+}
+
+/// A source that counts reads of entry bundles, to pin the streamed pass's read volume:
+/// the bundles are read once, plus one extra streamed read only when a repeat must be
+/// resolved (option (a) of the slice: a second pass, and only for the repeats).
+struct BundleCounter<'a> {
+    inner: &'a DirSource,
+    bundle_reads: std::cell::Cell<usize>,
+}
+
+impl Source for BundleCounter<'_> {
+    fn read(&self, path: &str) -> io::Result<Option<Vec<u8>>> {
+        if path.starts_with("tile/entries/") {
+            self.bundle_reads.set(self.bundle_reads.get() + 1);
+        }
+        self.inner.read(path)
+    }
+    fn list(&self, prefix: &str) -> io::Result<Vec<String>> {
+        self.inner.list(prefix)
+    }
+}
+
+#[test]
+fn the_bundles_are_read_once_unless_a_repeat_must_be_resolved() {
+    // A consistent log: every bundle read exactly once by the streamed pass.
+    let clean = record_log(
+        "stream-count-clean",
+        &[
+            verdict("svc.a", 1),
+            verdict("svc.a", 2),
+            verdict("svc.a", 3),
+        ],
+    );
+    let counter = BundleCounter {
+        inner: &DirSource(clean),
+        bundle_reads: 0.into(),
+    };
+    let report = verify(&counter, &config(&golden_signer(), true)).unwrap();
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert_eq!(counter.bundle_reads.get(), 1, "one bundle, read once");
+
+    // A repeated sequence: one extra streamed read of the bundles resolves its first index.
+    let repeated = record_log(
+        "stream-count-repeat",
+        &[
+            verdict("svc.a", 1),
+            verdict("svc.a", 2),
+            verdict("svc.a", 2),
+            verdict("svc.a", 3),
+        ],
+    );
+    let counter = BundleCounter {
+        inner: &DirSource(repeated),
+        bundle_reads: 0.into(),
+    };
+    let report = verify(&counter, &config(&golden_signer(), true)).unwrap();
+    assert_eq!(report.reasons(), [ProducerSeqRepeat]);
+    assert_eq!(
+        report.findings[0].detail,
+        "producer r service \"svc.a\": sequence 2 at entries 1 and 2"
+    );
+    assert_eq!(
+        counter.bundle_reads.get(),
+        2,
+        "the repeat costs one extra streamed read"
+    );
+}

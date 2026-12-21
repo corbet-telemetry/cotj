@@ -289,6 +289,94 @@ impl Tree {
     }
 }
 
+/// A streaming Merkle fold that retains only the frontier: one complete-subtree hash per set bit
+/// of the current size, `O(log n)` hashes in all. Leaves are appended in order; the root after
+/// any prefix is [`Frontier::root`], identical to [`Tree::root_at`] for the same leaves, and
+/// every hash completed at a tile height (a multiple of 8) is handed back as it completes, in
+/// leaf order — exactly the sequence [`Tree::node`] exposes at those heights. Nothing about
+/// earlier leaves is retained once their subtree has folded.
+#[derive(Clone, Debug, Default)]
+pub struct Frontier {
+    /// `slots[h]` is the open complete subtree of height `h`, present exactly when bit `h` of
+    /// `size` is set.
+    slots: Vec<Option<Hash>>,
+    size: u64,
+}
+
+impl Frontier {
+    /// An empty frontier (the root of zero leaves).
+    pub fn new() -> Frontier {
+        Frontier::default()
+    }
+
+    /// The number of leaves appended so far.
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Append one leaf hash, folding complete subtrees exactly as
+    /// [`Tree::append_leaf_hash`] folds them. Returns the subtrees completed at tile heights
+    /// (height a positive multiple of 8) by this leaf, as `(height, hash)` pairs in increasing
+    /// height — at most one per height, in the order the tiles at those heights complete.
+    pub fn append_leaf_hash(&mut self, leaf: Hash) -> Vec<(u32, Hash)> {
+        let mut done = Vec::new();
+        let mut height = 0usize;
+        let mut h = leaf;
+        loop {
+            if self.slots.len() == height {
+                self.slots.push(None);
+            }
+            if let Some(left) = self.slots[height].take() {
+                h = node_hash(&left, &h);
+                height += 1;
+                if height.is_multiple_of(8) {
+                    done.push((height as u32, h));
+                }
+            } else {
+                self.slots[height] = Some(h);
+                break;
+            }
+        }
+        self.size += 1;
+        done
+    }
+
+    /// The root of the leaves appended so far: the frontier's complete subtrees (the binary
+    /// decomposition of the size, in leaf order) recombined by the same split recursion as
+    /// [`Tree::mth`]. A plain left fold of the parts is *not* the RFC 6962 root at
+    /// non-power-of-two sizes.
+    pub fn root(&self) -> Hash {
+        // Parts in leaf order: descending height (the largest subtree is leftmost).
+        let mut parts: Vec<(u32, Hash)> = Vec::new();
+        for (height, slot) in self.slots.iter().enumerate().rev() {
+            if let Some(h) = slot {
+                parts.push((height as u32, *h));
+            }
+        }
+        let total = self.size;
+        fn combine(parts: &[(u32, Hash)], total: u64) -> Hash {
+            if total == 0 {
+                return empty_root();
+            }
+            if parts.len() == 1 {
+                return parts[0].1;
+            }
+            // total > 1: split at the largest power of two below it, as `Tree::mth` does; the
+            // parts left of the split are the widest ones whose sizes sum to it.
+            let k = split(total);
+            let mut acc = 0u64;
+            let mut at = 0;
+            while acc < k {
+                acc += 1u64 << parts[at].0;
+                at += 1;
+            }
+            debug_assert!(acc == k && at >= 1 && at < parts.len());
+            node_hash(&combine(&parts[..at], k), &combine(&parts[at..], total - k))
+        }
+        combine(&parts, total)
+    }
+}
+
 /// Verify that `leaf` (a leaf hash) is leaf number `index` of the tree of `size` leaves whose root
 /// is `root`, given the audit `proof` (RFC 9162 section 2.1.3.2).
 pub fn verify_inclusion(

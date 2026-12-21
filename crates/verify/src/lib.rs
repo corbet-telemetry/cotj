@@ -14,7 +14,7 @@ pub mod cli;
 use journal::note::{Checkpoint, NoteError, Verifier};
 use journal::record::{Body, Producer};
 use journal::tile::{self, Kind, TILE_WIDTH, TileId};
-use journal::{Hash, Record, Tree, leaf_hash};
+use journal::{Frontier, Hash, Record, leaf_hash};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
@@ -690,203 +690,588 @@ pub fn verify(src: &dyn Source, cfg: &Config) -> io::Result<Report> {
     };
     run.report.size = Some(target.size);
 
-    // 3. The tiles: rebuild the tree from level 0 at the target size.
-    let tree = run.rebuild(target.size)?;
-    let entries = run.bundles(target.size)?;
-    if let Some(tree) = &tree {
-        run.report.root = Some(tree.root());
-        if tree.root() != target.root {
-            run.find(
-                Reason::RootMismatch,
-                format!(
-                    "tiles give a root other than the {} of size {}",
-                    if signed.contains_key(&target.size) {
-                        "checkpoint"
-                    } else {
-                        "head"
-                    },
-                    target.size
-                ),
-            );
-        }
-        if let Some(entries) = &entries {
-            run.entry_hashes(tree, entries);
-        }
-        // 4. Every tile and bundle any checkpoint (or the head) needs, and every older checkpoint.
-        let mut sizes: BTreeSet<u64> = signed.keys().copied().collect();
-        sizes.insert(target.size);
-        run.other_tiles(tree, entries.as_deref(), &sizes)?;
-        for (size, (cp, _)) in &signed {
-            if *size < target.size && tree.root_at(*size).ok() != Some(cp.root) {
-                run.find(
-                    Reason::Fork,
-                    format!(
-                        "checkpoint of size {size} is not a prefix of the tree of size {}",
-                        target.size
-                    ),
-                );
-            }
-        }
-    }
-
-    // 5. Producer sequences.
-    if cfg.check_records
-        && tree.is_some()
-        && let Some(entries) = &entries
-    {
-        run.sequences(entries);
-    }
+    // 3+4+5. One streamed pass in tile order (constant tree memory): level 0 tiles and entry
+    // bundles window by window, frontier fold, per-window tile/bundle/stray checks, roots at the
+    // signed sizes captured as the stream reaches them, and the producer-sequence bookkeeping.
+    // Findings are bucketed per check and emitted in the order the checks used to run, so the
+    // report is byte-identical to the collecting pass this replaced.
+    run.streamed_pass(&target, &signed)?;
     Ok(run.report)
 }
 
 impl Run<'_> {
-    fn read_tile(&mut self, id: &TileId, missing: Reason) -> io::Result<Option<Vec<u8>>> {
-        let path = id.path();
-        let got = self.src.read(&path)?;
-        if got.is_none() {
-            self.find(missing, format!("{path} does not exist"));
-        }
-        Ok(got)
-    }
-
-    /// The tree of `size` leaves from its level 0 tiles, or `None` (with findings) if a tile is
-    /// missing or malformed.
-    fn rebuild(&mut self, size: u64) -> io::Result<Option<Tree>> {
-        let mut tree = Tree::new();
-        let mut ok = true;
-        for id in tile::all_for_size(size)
-            .into_iter()
-            .filter(|t| t.kind == Kind::Hashes(0))
-        {
-            let Some(bytes) = self.read_tile(&id, Reason::TileMissing)? else {
-                ok = false;
-                continue;
-            };
-            if bytes.len() != usize::from(id.width) * 32 {
-                self.find(
-                    Reason::TileMalformed,
-                    format!(
-                        "{} has {} bytes, expected {}",
-                        id.path(),
-                        bytes.len(),
-                        usize::from(id.width) * 32
-                    ),
-                );
-                ok = false;
-                continue;
-            }
-            for h in bytes.as_chunks::<32>().0 {
-                tree.append_leaf_hash(Hash(*h));
-            }
-        }
-        Ok(ok.then_some(tree))
-    }
-
-    /// The entries of `size` leaves from their bundles, or `None` (with findings).
-    fn bundles(&mut self, size: u64) -> io::Result<Option<Vec<Vec<u8>>>> {
-        let mut entries = Vec::new();
-        let mut ok = true;
-        for id in tile::all_for_size(size)
-            .into_iter()
-            .filter(|t| t.kind == Kind::Entries)
-        {
-            let Some(bytes) = self.read_tile(&id, Reason::BundleMissing)? else {
-                ok = false;
-                continue;
-            };
-            match tile::decode_bundle(&bytes) {
-                Ok(list) if list.len() == usize::from(id.width) => {
-                    entries.extend(list.into_iter().map(<[u8]>::to_vec))
-                }
-                Ok(list) => {
-                    self.find(
-                        Reason::BundleMalformed,
-                        format!(
-                            "{} holds {} entries, expected {}",
-                            id.path(),
-                            list.len(),
-                            id.width
-                        ),
-                    );
-                    ok = false;
-                }
-                Err(e) => {
-                    self.find(Reason::BundleMalformed, format!("{}: {e}", id.path()));
-                    ok = false;
-                }
-            }
-        }
-        Ok(ok.then_some(entries))
-    }
-
-    fn entry_hashes(&mut self, tree: &Tree, entries: &[Vec<u8>]) {
-        for (i, e) in entries.iter().enumerate() {
-            if tree.leaf_hash_at(i as u64).ok() != Some(leaf_hash(e)) {
-                self.find(
-                    Reason::EntryHashMismatch,
-                    format!("entry {i} does not hash to its leaf hash"),
-                );
-            }
-        }
-    }
-
-    /// Every other tile and bundle that a checkpoint of one of `sizes` needs must exist and equal
-    /// what the tree (and the entries) give for it.
-    fn other_tiles(
+    /// The one streamed pass over the tree of `target.size` leaves: level 0 tiles and entry
+    /// bundles window by window (one tile of each at a time, never the whole log), every leaf
+    /// folded into a [`Frontier`] as it streams by, roots at the signed sizes captured as the
+    /// stream's count reaches them, and every other tile, older bundle and stray judged at the
+    /// moment its last hash or entry has streamed by — judged from that tile's own buffered
+    /// hashes (at most 256) or the current window's entry slice. Findings are bucketed per check
+    /// and appended in the order the checks used to run (level 0 tiles, bundles, root, entry
+    /// hashes, other tiles in tile-id order, strays in path order, older-checkpoint prefixes,
+    /// then producer sequences), so the report is byte-identical to the collecting pass.
+    #[allow(clippy::too_many_lines)]
+    fn streamed_pass(
         &mut self,
-        tree: &Tree,
-        entries: Option<&[Vec<u8>]>,
-        sizes: &BTreeSet<u64>,
+        target: &Checkpoint,
+        signed: &BTreeMap<u64, (Checkpoint, String)>,
     ) -> io::Result<()> {
-        let ids_needed: BTreeSet<TileId> =
-            sizes.iter().flat_map(|s| tile::all_for_size(*s)).collect();
-        let ids = ids_needed.clone();
-        let top_set = tile::all_for_size(sizes.last().copied().unwrap_or(0));
-        for id in ids {
-            // The level 0 tiles and bundles of the top size were read and checked above.
-            let already =
-                top_set.contains(&id) && matches!(id.kind, Kind::Entries | Kind::Hashes(0));
-            if already {
+        let size = target.size;
+        let top: Vec<TileId> = tile::all_for_size(size);
+        let top_set: BTreeSet<TileId> = top.iter().copied().collect();
+        let mut sizes: BTreeSet<u64> = signed.keys().copied().collect();
+        sizes.insert(size);
+        let needed: BTreeSet<TileId> = sizes.iter().flat_map(|s| tile::all_for_size(*s)).collect();
+
+        let mut b_tiles: Vec<Finding> = Vec::new();
+        let mut b_bundles: Vec<Finding> = Vec::new();
+        let mut b_entry_hash: Vec<Finding> = Vec::new();
+        let mut other: BTreeMap<TileId, OtherOutcome> = BTreeMap::new();
+        let mut stray_out: BTreeMap<String, StrayOutcome> = BTreeMap::new();
+        let mut seq = SeqPass::default();
+
+        // Needed tiles the top size's own level 0 tiles and bundles do not already cover, and
+        // stray tiles within coverage: watched as their hashes stream by. Older entry bundles
+        // are judged by range from the window that ends them.
+        let mut needed_watches: Vec<Watch> = Vec::new();
+        let mut stray_watches: Vec<Watch> = Vec::new();
+        let mut need_entry: Vec<TileId> = Vec::new();
+        let mut stray_entry: Vec<(String, TileId)> = Vec::new();
+        for id in &needed {
+            if top_set.contains(id) && matches!(id.kind, Kind::Entries | Kind::Hashes(0)) {
                 continue;
             }
             match id.kind {
-                Kind::Hashes(_) => {
-                    let Some(bytes) = self.read_tile(&id, Reason::TileMissing)? else {
-                        continue;
-                    };
-                    match tile::hash_tile(tree, &id) {
-                        Ok(want) if want == bytes => {}
-                        Ok(_) => self.find(
-                            Reason::TileMismatch,
-                            format!("{} differs from the tree", id.path()),
-                        ),
-                        Err(e) => self.find(Reason::TileMalformed, format!("{}: {e}", id.path())),
+                Kind::Entries => need_entry.push(*id),
+                _ => needed_watches.push(Watch {
+                    id: *id,
+                    path: id.path(),
+                    buf: Vec::new(),
+                }),
+            }
+        }
+        let stray_paths = self.stray_candidates(size)?;
+        for path in &stray_paths {
+            let Some(id) = TileId::parse(path) else {
+                continue;
+            };
+            if needed.contains(&id) {
+                continue;
+            }
+            match id.kind {
+                Kind::Hashes(level) => {
+                    let span = 1u64 << (8 * u32::from(level));
+                    let end = (id.index * TILE_WIDTH + u64::from(id.width)) * span;
+                    if end <= size {
+                        stray_watches.push(Watch {
+                            id,
+                            path: path.clone(),
+                            buf: Vec::new(),
+                        });
+                    } else {
+                        stray_out.insert(path.clone(), StrayOutcome::Beyond);
                     }
                 }
                 Kind::Entries => {
-                    let Some(bytes) = self.read_tile(&id, Reason::BundleMissing)? else {
-                        continue;
-                    };
-                    let Some(entries) = entries else { continue };
-                    let from = (id.index * TILE_WIDTH) as usize;
-                    let want = entries
-                        .get(from..from + usize::from(id.width))
-                        .and_then(|s| tile::encode_bundle(s.iter().map(Vec::as_slice)).ok());
-                    if want.as_deref() != Some(bytes.as_slice()) {
-                        self.find(
-                            Reason::BundleMismatch,
-                            format!("{} is not a prefix of the entries", id.path()),
-                        );
+                    if id.index * TILE_WIDTH + u64::from(id.width) <= size {
+                        stray_entry.push((path.clone(), id));
+                    } else {
+                        stray_out.insert(path.clone(), StrayOutcome::Beyond);
                     }
                 }
             }
         }
-        self.stray_tiles(
-            tree,
-            entries,
-            &ids_needed,
-            sizes.last().copied().unwrap_or(0),
-        )
+
+        let mut frontier = Frontier::new();
+        let mut captured: BTreeMap<u64, Hash> = BTreeMap::new();
+        captured.insert(0, frontier.root());
+        let mut tree_ok = true;
+        let mut entries_ok = true;
+        let mut level_done = [0u64; 8];
+
+        let windows: Vec<(u64, u16)> = top
+            .iter()
+            .filter(|t| t.kind == Kind::Entries)
+            .map(|t| (t.index, t.width))
+            .collect();
+        for &(index, width) in &windows {
+            let tile_id = TileId {
+                kind: Kind::Hashes(0),
+                index,
+                width,
+            };
+            let bundle_id = TileId {
+                kind: Kind::Entries,
+                index,
+                width,
+            };
+            let tile_hashes: Option<Vec<Hash>> = match self.src.read(&tile_id.path())? {
+                None => {
+                    tree_ok = false;
+                    b_tiles.push(Finding {
+                        reason: Reason::TileMissing,
+                        detail: format!("{} does not exist", tile_id.path()),
+                    });
+                    None
+                }
+                Some(bytes) if bytes.len() != usize::from(width) * 32 => {
+                    tree_ok = false;
+                    b_tiles.push(Finding {
+                        reason: Reason::TileMalformed,
+                        detail: format!(
+                            "{} has {} bytes, expected {}",
+                            tile_id.path(),
+                            bytes.len(),
+                            usize::from(width) * 32
+                        ),
+                    });
+                    None
+                }
+                Some(bytes) => Some(bytes.as_chunks::<32>().0.iter().map(|h| Hash(*h)).collect()),
+            };
+            let list: Option<Vec<Vec<u8>>> = match self.src.read(&bundle_id.path())? {
+                None => {
+                    entries_ok = false;
+                    b_bundles.push(Finding {
+                        reason: Reason::BundleMissing,
+                        detail: format!("{} does not exist", bundle_id.path()),
+                    });
+                    None
+                }
+                Some(bytes) => match tile::decode_bundle(&bytes) {
+                    Ok(list) if list.len() == usize::from(width) => {
+                        Some(list.into_iter().map(<[u8]>::to_vec).collect())
+                    }
+                    Ok(list) => {
+                        entries_ok = false;
+                        b_bundles.push(Finding {
+                            reason: Reason::BundleMalformed,
+                            detail: format!(
+                                "{} holds {} entries, expected {}",
+                                bundle_id.path(),
+                                list.len(),
+                                width
+                            ),
+                        });
+                        None
+                    }
+                    Err(e) => {
+                        entries_ok = false;
+                        b_bundles.push(Finding {
+                            reason: Reason::BundleMalformed,
+                            detail: format!("{}: {e}", bundle_id.path()),
+                        });
+                        None
+                    }
+                },
+            };
+            if !tree_ok {
+                continue;
+            }
+            // Older entry bundles and stray bundles ending in this window, judged from this
+            // window's slice (each is a prefix of it).
+            if tile_hashes.is_some() && list.is_some() {
+                let entries = list.as_deref().expect("checked above");
+                let need_now: Vec<TileId> = need_entry
+                    .iter()
+                    .copied()
+                    .filter(|id| id.index == index && !other.contains_key(id))
+                    .collect();
+                for id in need_now {
+                    let outcome = match self.src.read(&id.path())? {
+                        None => OtherOutcome::Missing,
+                        Some(bytes) => {
+                            let take = usize::from(id.width).min(entries.len());
+                            let want =
+                                tile::encode_bundle(entries[..take].iter().map(Vec::as_slice)).ok();
+                            if take == usize::from(id.width)
+                                && want.as_deref() == Some(bytes.as_slice())
+                            {
+                                OtherOutcome::Ok
+                            } else {
+                                OtherOutcome::Mismatch
+                            }
+                        }
+                    };
+                    other.insert(id, outcome);
+                }
+                let stray_now: Vec<(String, TileId)> = stray_entry
+                    .iter()
+                    .filter(|(path, id)| id.index == index && !stray_out.contains_key(path))
+                    .cloned()
+                    .collect();
+                for (path, id) in stray_now {
+                    if let Some(bytes) = self.src.read(&path)? {
+                        let take = usize::from(id.width).min(entries.len());
+                        let want =
+                            tile::encode_bundle(entries[..take].iter().map(Vec::as_slice)).ok();
+                        let outcome = if take == usize::from(id.width)
+                            && want.as_deref() == Some(bytes.as_slice())
+                        {
+                            StrayOutcome::Agree
+                        } else {
+                            StrayOutcome::Disagree
+                        };
+                        stray_out.insert(path, outcome);
+                    } else {
+                        stray_out.insert(path, StrayOutcome::Silent);
+                    }
+                }
+            }
+            let Some(hashes) = &tile_hashes else {
+                continue;
+            };
+            for (j, h) in hashes.iter().enumerate() {
+                let i = index * TILE_WIDTH + j as u64;
+                if let Some(entries) = &list {
+                    let entry = &entries[j];
+                    if leaf_hash(entry) != *h {
+                        b_entry_hash.push(Finding {
+                            reason: Reason::EntryHashMismatch,
+                            detail: format!("entry {i} does not hash to its leaf hash"),
+                        });
+                    }
+                    if self.cfg.check_records {
+                        seq.observe(i, entry);
+                    }
+                }
+                for watches in [&mut needed_watches, &mut stray_watches] {
+                    for watch in watches.iter_mut() {
+                        if watch.id.kind == Kind::Hashes(0)
+                            && watch.id.index * TILE_WIDTH <= i
+                            && i < watch.id.index * TILE_WIDTH + u64::from(watch.id.width)
+                        {
+                            watch.buf.push(*h);
+                        }
+                    }
+                }
+                for (height, node) in frontier.append_leaf_hash(*h) {
+                    let level = (height / 8) as usize;
+                    let at = level_done[level];
+                    level_done[level] += 1;
+                    for watches in [&mut needed_watches, &mut stray_watches] {
+                        for watch in watches.iter_mut() {
+                            if watch.id.kind == Kind::Hashes(level as u8)
+                                && watch.id.index * TILE_WIDTH <= at
+                                && at < watch.id.index * TILE_WIDTH + u64::from(watch.id.width)
+                            {
+                                watch.buf.push(node);
+                            }
+                        }
+                    }
+                }
+                self.drain_watches(
+                    &mut needed_watches,
+                    &mut stray_watches,
+                    &mut other,
+                    &mut stray_out,
+                )?;
+                if signed.contains_key(&frontier.size()) {
+                    captured.insert(frontier.size(), frontier.root());
+                }
+            }
+        }
+
+        let have_tree = tree_ok;
+        let have_entries = entries_ok;
+        self.report.findings.extend(b_tiles);
+        self.report.findings.extend(b_bundles);
+        if have_tree {
+            let root = frontier.root();
+            self.report.root = Some(root);
+            if root != target.root {
+                self.find(
+                    Reason::RootMismatch,
+                    format!(
+                        "tiles give a root other than the {} of size {}",
+                        if signed.contains_key(&target.size) {
+                            "checkpoint"
+                        } else {
+                            "head"
+                        },
+                        target.size
+                    ),
+                );
+            }
+            if have_entries {
+                self.report.findings.extend(b_entry_hash);
+            }
+            // Older entry bundles in windows whose bundle was bad were never judged: a missing
+            // one is still a finding; a present one cannot be compared without the entries.
+            for id in &need_entry {
+                if !other.contains_key(id) {
+                    let path = id.path();
+                    let outcome = if self.src.read(&path)?.is_none() {
+                        OtherOutcome::Missing
+                    } else {
+                        OtherOutcome::Mismatch
+                    };
+                    other.insert(*id, outcome);
+                }
+            }
+            for id in &needed {
+                if top_set.contains(id) && matches!(id.kind, Kind::Entries | Kind::Hashes(0)) {
+                    continue;
+                }
+                match other.remove(id).unwrap_or(match id.kind {
+                    Kind::Hashes(level) => OtherOutcome::Malformed(level),
+                    Kind::Entries => OtherOutcome::Mismatch,
+                }) {
+                    OtherOutcome::Ok => {}
+                    OtherOutcome::Missing => {
+                        let reason = if matches!(id.kind, Kind::Entries) {
+                            Reason::BundleMissing
+                        } else {
+                            Reason::TileMissing
+                        };
+                        self.find(reason, format!("{} does not exist", id.path()));
+                    }
+                    OtherOutcome::Mismatch => match id.kind {
+                        Kind::Hashes(_) => self.find(
+                            Reason::TileMismatch,
+                            format!("{} differs from the tree", id.path()),
+                        ),
+                        Kind::Entries => {
+                            if have_entries {
+                                self.find(
+                                    Reason::BundleMismatch,
+                                    format!("{} is not a prefix of the entries", id.path()),
+                                );
+                            }
+                        }
+                    },
+                    OtherOutcome::Malformed(level) => self.find(
+                        Reason::TileMalformed,
+                        format!(
+                            "{}: the tree does not hold the {} hashes of tile {} at level {}",
+                            id.path(),
+                            id.width,
+                            id.index,
+                            level
+                        ),
+                    ),
+                }
+            }
+            for path in &stray_paths {
+                let Some(id) = TileId::parse(path) else {
+                    continue;
+                };
+                if needed.contains(&id) {
+                    continue;
+                }
+                match stray_out.get(path).copied().unwrap_or(StrayOutcome::Beyond) {
+                    StrayOutcome::Agree | StrayOutcome::Silent => {}
+                    StrayOutcome::Disagree => {
+                        if !(matches!(id.kind, Kind::Entries) && !have_entries) {
+                            let reason = if matches!(id.kind, Kind::Entries) {
+                                Reason::BundleMismatch
+                            } else {
+                                Reason::TileMismatch
+                            };
+                            self.find(reason, format!("{path} differs from the log"));
+                        }
+                    }
+                    StrayOutcome::Beyond => {
+                        if matches!(id.kind, Kind::Entries) && !have_entries {
+                            // With the entries unknown a bundle cannot be judged.
+                        } else if self.src.staged() {
+                            self.report.pending_tiles.push(path.clone());
+                        } else {
+                            self.find(
+                                Reason::TileBeyondCoverage,
+                                format!("{path} is beyond what the checkpoints and head cover"),
+                            );
+                        }
+                    }
+                }
+            }
+            for (sz, (cp, _)) in signed {
+                if *sz < size && captured.get(sz) != Some(&cp.root) {
+                    self.find(
+                        Reason::Fork,
+                        format!(
+                            "checkpoint of size {sz} is not a prefix of the tree of size {size}"
+                        ),
+                    );
+                }
+            }
+        }
+
+        // 5. Producer sequences.
+        if self.cfg.check_records && have_tree && have_entries {
+            self.finish_sequences(&mut seq, size)?;
+        }
+        Ok(())
+    }
+
+    /// Judge every watch whose tile is now complete (its buffered hashes reached its width):
+    /// read its file and compare, recording the outcome for emission in check order.
+    fn drain_watches(
+        &mut self,
+        needed_watches: &mut Vec<Watch>,
+        stray_watches: &mut Vec<Watch>,
+        other: &mut BTreeMap<TileId, OtherOutcome>,
+        stray_out: &mut BTreeMap<String, StrayOutcome>,
+    ) -> io::Result<()> {
+        let mut i = 0;
+        while i < needed_watches.len() {
+            if needed_watches[i].buf.len() == usize::from(needed_watches[i].id.width) {
+                let watch = needed_watches.remove(i);
+                let outcome = match self.src.read(&watch.id.path())? {
+                    None => OtherOutcome::Missing,
+                    Some(bytes) => {
+                        let mut want = Vec::with_capacity(watch.buf.len() * 32);
+                        for h in &watch.buf {
+                            want.extend_from_slice(&h.0);
+                        }
+                        if want == bytes {
+                            OtherOutcome::Ok
+                        } else {
+                            OtherOutcome::Mismatch
+                        }
+                    }
+                };
+                other.insert(watch.id, outcome);
+            } else {
+                i += 1;
+            }
+        }
+        let mut i = 0;
+        while i < stray_watches.len() {
+            if stray_watches[i].buf.len() == usize::from(stray_watches[i].id.width) {
+                let watch = stray_watches.remove(i);
+                let outcome = match self.src.read(&watch.path)? {
+                    None => StrayOutcome::Silent,
+                    Some(bytes) => {
+                        let mut want = Vec::with_capacity(watch.buf.len() * 32);
+                        for h in &watch.buf {
+                            want.extend_from_slice(&h.0);
+                        }
+                        if want == bytes {
+                            StrayOutcome::Agree
+                        } else {
+                            StrayOutcome::Disagree
+                        }
+                    }
+                };
+                stray_out.insert(watch.path.clone(), outcome);
+            } else {
+                i += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Finish the producer-sequence checks from the streamed bookkeeping: resolve the first
+    /// index of every repeated sequence (one extra streamed read of the bundles, only when a
+    /// repeat exists), emit the record findings in entry order, then one gap finding per space.
+    fn finish_sequences(&mut self, seq: &mut SeqPass, size: u64) -> io::Result<()> {
+        let mut wanted: BTreeMap<Space, BTreeSet<u64>> = BTreeMap::new();
+        for event in &seq.events {
+            if let SeqEvent::Repeat {
+                first: None,
+                space,
+                seq: n,
+                ..
+            } = event
+            {
+                wanted.entry(space.clone()).or_default().insert(*n);
+            }
+        }
+        if !wanted.is_empty() {
+            for id in tile::all_for_size(size)
+                .into_iter()
+                .filter(|t| t.kind == Kind::Entries)
+            {
+                let Some(bytes) = self.src.read(&id.path())? else {
+                    continue;
+                };
+                let Ok(list) = tile::decode_bundle(&bytes) else {
+                    continue;
+                };
+                for (j, entry) in list.iter().enumerate() {
+                    let Ok(rec) = Record::parse(entry) else {
+                        continue;
+                    };
+                    let space = (
+                        producer_name(rec.producer),
+                        rec.service.as_str().to_string(),
+                    );
+                    if wanted
+                        .get(&space)
+                        .is_some_and(|ns| ns.contains(&rec.producer_seq.get()))
+                    {
+                        let at = (id.index * TILE_WIDTH) as usize + j;
+                        for event in &mut seq.events {
+                            if let SeqEvent::Repeat {
+                                first,
+                                space: s2,
+                                seq: n2,
+                                ..
+                            } = event
+                                && first.is_none()
+                                && s2 == &space
+                                && *n2 == rec.producer_seq.get()
+                            {
+                                *first = Some(at);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for event in &seq.events {
+            match event {
+                SeqEvent::Invalid(finding) => self.report.findings.push(finding.clone()),
+                SeqEvent::Repeat {
+                    space,
+                    seq: n,
+                    first,
+                    second,
+                } => self.find(
+                    Reason::ProducerSeqRepeat,
+                    format!(
+                        "producer {} service {:?}: sequence {n} at entries {} and {second}",
+                        space.0,
+                        space.1,
+                        first.unwrap_or(*second)
+                    ),
+                ),
+            }
+        }
+        self.report.recorded_gaps.append(&mut seq.recorded_gaps);
+        self.report.conflicts.append(&mut seq.conflicts);
+        let declared_all = std::mem::take(&mut seq.declared);
+        for (space, present) in &seq.present {
+            let Some((_, hi)) = present.last_key_value() else {
+                continue;
+            };
+            let hi = *hi;
+            let declared = declared_all
+                .get(space)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            // Ranges between neighbouring present ranges, never one entry per number: a
+            // producer_seq may be as large as 2^53 - 1.
+            let mut missing: Vec<(u64, u64)> = Vec::new();
+            let mut prev = 0u64;
+            for (&a, &b) in present {
+                if a > prev + 1 {
+                    missing.extend(subtract((prev + 1, a - 1), declared));
+                }
+                prev = b;
+            }
+            if let Some(&(first, _)) = missing.first() {
+                let count: u64 = missing.iter().map(|&(x, y)| y - x + 1).sum();
+                self.find(
+                    Reason::ProducerSeqGap,
+                    format!(
+                        "producer {} service {:?}: {count} missing below {hi}, first {first}",
+                        space.0, space.1
+                    ),
+                );
+            }
+        }
+        Ok(())
     }
 
     /// The keys a stray-tile scan has to look at, kind by kind (the entry bundles and each hash
@@ -926,131 +1311,160 @@ impl Run<'_> {
         out.dedup();
         Ok(out)
     }
+}
 
-    /// A tile or bundle that no checkpoint or head needs (a superseded partial, or a crashed
-    /// write): where the tree and entries cover it, it must agree; beyond them it must not exist.
-    fn stray_tiles(
-        &mut self,
-        tree: &Tree,
-        entries: Option<&[Vec<u8>]>,
-        needed: &BTreeSet<TileId>,
-        covered: u64,
-    ) -> io::Result<()> {
-        for path in self.stray_candidates(covered)? {
-            let Some(id) = TileId::parse(&path) else {
-                continue;
-            };
-            if needed.contains(&id) {
-                continue;
-            }
-            let Some(bytes) = self.src.read(&path)? else {
-                continue;
-            };
-            let want = match id.kind {
-                Kind::Hashes(_) => tile::hash_tile(tree, &id).ok(),
-                Kind::Entries => entries.and_then(|all| {
-                    let from = (id.index * TILE_WIDTH) as usize;
-                    all.get(from..from + usize::from(id.width))
-                        .and_then(|s| tile::encode_bundle(s.iter().map(Vec::as_slice)).ok())
-                }),
-            };
-            match want {
-                Some(w) if w == bytes => {}
-                Some(_) => {
-                    let reason = if matches!(id.kind, Kind::Entries) {
-                        Reason::BundleMismatch
-                    } else {
-                        Reason::TileMismatch
-                    };
-                    self.find(reason, format!("{path} differs from the log"));
-                }
-                // Not covered. With the entries unknown (their own findings are already made)
-                // a bundle cannot be judged.
-                None if matches!(id.kind, Kind::Entries) && entries.is_none() => {}
-                None if self.src.staged() => self.report.pending_tiles.push(path),
-                None => self.find(
-                    Reason::TileBeyondCoverage,
-                    format!("{path} is beyond what the checkpoints and head cover"),
-                ),
-            }
-        }
-        Ok(())
-    }
+/// One (producer, service) sequence space: producer name, service.
+type Space = (String, String);
 
-    /// Producer sequences: per (producer, service) space, the numbers in the log must be unique and
-    /// every number from 1 up to the largest seen must be present or inside a gap that an
-    /// `evidence_lost` record declares. Order of arrival does not matter: a late record may fill a
-    /// gap. A `conflict` record is the writer's own record about a refused duplicate: it is listed
-    /// and is not a repeat.
-    fn sequences(&mut self, entries: &[Vec<u8>]) {
-        type Space = (String, String);
-        fn producer_name(p: Producer) -> String {
-            serde_json::to_string(&p)
-                .unwrap_or_default()
-                .trim_matches('"')
-                .to_string()
-        }
-        let mut seen: BTreeMap<Space, BTreeMap<u64, usize>> = BTreeMap::new();
-        let mut gaps: BTreeMap<Space, Vec<(u64, u64)>> = BTreeMap::new();
-        for (i, e) in entries.iter().enumerate() {
-            let rec = match Record::parse(e) {
-                Ok(r) => r,
-                Err(err) => {
-                    self.find(Reason::RecordInvalid, format!("entry {i}: {err}"));
-                    continue;
-                }
-            };
-            match &rec.body {
-                Body::EvidenceLost(l) => {
-                    if let Some(g) = &l.gap {
-                        let space = (producer_name(g.producer), g.service.as_str().to_string());
-                        let (from, to) = (g.from_seq.get(), g.to_seq.get());
-                        self.report.recorded_gaps.push(format!(
-                            "entry {i}: producer {} service {:?}: {from} to {to}",
-                            space.0, space.1
-                        ));
-                        gaps.entry(space).or_default().push((from, to));
-                    }
-                }
-                Body::Conflict(c) => {
-                    self.report.conflicts.push(format!(
-                        "entry {i}: producer {} service {:?} sequence {}: original {} conflicting {}",
-                        producer_name(c.subject.producer),
-                        c.subject.service.as_str(),
-                        c.subject.producer_seq.get(),
-                        c.original_hash.0,
-                        c.conflicting_hash.0
+/// The spelled producer name a space is keyed and reported by: its JSON form without quotes.
+fn producer_name(p: Producer) -> String {
+    serde_json::to_string(&p)
+        .unwrap_or_default()
+        .trim_matches('"')
+        .to_string()
+}
+
+/// The verdict for one needed tile or bundle, recorded when its last hash or entry streamed
+/// by and emitted in tile-id order afterwards.
+#[derive(Clone, Copy)]
+enum OtherOutcome {
+    /// Present and byte-identical.
+    Ok,
+    /// The file does not exist.
+    Missing,
+    /// Present but differs.
+    Mismatch,
+    /// The tree does not hold a hash this tile needs (the level).
+    Malformed(u8),
+}
+
+/// The verdict for one stray tile or bundle, recorded when it could be judged.
+#[derive(Clone, Copy)]
+enum StrayOutcome {
+    /// Within coverage and byte-identical.
+    Agree,
+    /// Within coverage but differs.
+    Disagree,
+    /// Beyond what any checkpoint or the head covers.
+    Beyond,
+    /// Cannot be judged (vanished, or no entries to compare a bundle against).
+    Silent,
+}
+
+/// A hash tile being filled as its hashes stream by: at most 256 hashes.
+struct Watch {
+    /// The tile.
+    id: TileId,
+    /// Its path (for a stray, the listed path, which parses to `id`).
+    path: String,
+    /// Hashes seen so far, in tile order.
+    buf: Vec<Hash>,
+}
+
+/// One record-level finding of the sequence pass, in entry order.
+#[derive(Clone)]
+enum SeqEvent {
+    /// An entry that is not a journal record.
+    Invalid(Finding),
+    /// A repeated sequence number; `first` is resolved by a second streamed read when a
+    /// repeat exists (see `Run::finish_sequences`).
+    Repeat {
+        /// The space.
+        space: Space,
+        /// The repeated number.
+        seq: u64,
+        /// Leaf index of the first occurrence, once resolved.
+        first: Option<usize>,
+        /// Leaf index of this repeat.
+        second: usize,
+    },
+}
+
+/// The producer-sequence bookkeeping of the streamed pass. Exactness is kept without a
+/// per-record set: present numbers are kept as merged ranges per space (one range per space
+/// for a producer whose numbers arrive in order), so a repeat is a number already inside a
+/// range and a gap is what the ranges and the declared gap ranges leave uncovered below the
+/// per-space maximum — range arithmetic, never one entry per number.
+#[derive(Default)]
+struct SeqPass {
+    /// Present numbers per space, as merged disjoint ranges (start -> end inclusive).
+    present: BTreeMap<Space, BTreeMap<u64, u64>>,
+    /// Declared gap ranges per space, from `evidence_lost` records.
+    declared: BTreeMap<Space, Vec<(u64, u64)>>,
+    /// Record findings in entry order.
+    events: Vec<SeqEvent>,
+    /// `evidence_lost` gap lines, in entry order.
+    recorded_gaps: Vec<String>,
+    /// `conflict` lines, in entry order.
+    conflicts: Vec<String>,
+}
+
+impl SeqPass {
+    /// Observe one entry (leaf index `i`) for the sequence checks.
+    fn observe(&mut self, i: u64, entry: &[u8]) {
+        let rec = match Record::parse(entry) {
+            Ok(r) => r,
+            Err(err) => {
+                self.events.push(SeqEvent::Invalid(Finding {
+                    reason: Reason::RecordInvalid,
+                    detail: format!("entry {i}: {err}"),
+                }));
+                return;
+            }
+        };
+        match &rec.body {
+            Body::EvidenceLost(l) => {
+                if let Some(g) = &l.gap {
+                    let space = (producer_name(g.producer), g.service.as_str().to_string());
+                    let (from, to) = (g.from_seq.get(), g.to_seq.get());
+                    self.recorded_gaps.push(format!(
+                        "entry {i}: producer {} service {:?}: {from} to {to}",
+                        space.0, space.1
                     ));
+                    self.declared.entry(space).or_default().push((from, to));
                 }
-                _ => {}
             }
-            let producer = producer_name(rec.producer);
-            let service = rec.service.as_str().to_string();
-            let seq = rec.producer_seq.get();
-            let slot = seen.entry((producer.clone(), service.clone())).or_default();
-            if let Some(first) = slot.insert(seq, i) {
-                self.find(Reason::ProducerSeqRepeat, format!("producer {producer} service {service:?}: sequence {seq} at entries {first} and {i}"));
+            Body::Conflict(c) => {
+                self.conflicts.push(format!(
+                    "entry {i}: producer {} service {:?} sequence {}: original {} conflicting {}",
+                    producer_name(c.subject.producer),
+                    c.subject.service.as_str(),
+                    c.subject.producer_seq.get(),
+                    c.original_hash.0,
+                    c.conflicting_hash.0
+                ));
             }
+            _ => {}
         }
-        for (space, seqs) in seen {
-            let Some((&hi, _)) = seqs.last_key_value() else {
-                continue;
-            };
-            let declared = gaps.get(&space).map(Vec::as_slice).unwrap_or_default();
-            // Ranges between neighbouring numbers, never one entry per number: a producer_seq may
-            // be as large as 2^53 - 1.
-            let mut missing: Vec<(u64, u64)> = Vec::new();
-            let mut prev = 0;
-            for &n in seqs.keys() {
-                if n > prev + 1 {
-                    missing.extend(subtract((prev + 1, n - 1), declared));
-                }
-                prev = n;
+        let space = (
+            producer_name(rec.producer),
+            rec.service.as_str().to_string(),
+        );
+        let seq = rec.producer_seq.get();
+        let ranges = self.present.entry(space.clone()).or_default();
+        // Locate the range that could contain or neighbour `seq`.
+        let neighbour = ranges.range(..=seq).next_back().map(|(&a, &b)| (a, b));
+        match neighbour {
+            Some((_, b)) if seq <= b => {
+                self.events.push(SeqEvent::Repeat {
+                    space,
+                    seq,
+                    first: None,
+                    second: i as usize,
+                });
             }
-            if let Some(&(first, _)) = missing.first() {
-                let count: u64 = missing.iter().map(|&(a, b)| b - a + 1).sum();
-                let (producer, service) = space;
-                self.find(Reason::ProducerSeqGap, format!("producer {producer} service {service:?}: {count} missing below {hi}, first {first}"));
+            Some((a, b)) if seq == b + 1 => {
+                ranges.remove(&a);
+                ranges.insert(a, seq);
+            }
+            _ => {
+                // Merge with a following range starting at seq + 1, if any.
+                if let Some(&b) = ranges.get(&(seq + 1)) {
+                    ranges.remove(&(seq + 1));
+                    ranges.insert(seq, b);
+                } else {
+                    ranges.insert(seq, seq);
+                }
             }
         }
     }

@@ -10,6 +10,7 @@ pub mod record;
 pub mod tile;
 
 pub use merkle::{
-    Hash, ProofError, Tree, empty_root, leaf_hash, node_hash, verify_consistency, verify_inclusion,
+    Frontier, Hash, ProofError, Tree, empty_root, leaf_hash, node_hash, verify_consistency,
+    verify_inclusion,
 };
 pub use record::{MAX_RECORD_BYTES, Record, RecordError};

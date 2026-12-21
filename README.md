@@ -78,59 +78,54 @@ The writer's memory is bounded by (connections x (line bound + one 8 KiB read ch
 
 ## Verify in constant memory
 
-`cotj verify` takes 463 MiB at 1M records (brief D1 §5). This section is a note and a
-spike only — verify is not rewritten here. What follows reads `crates/verify/src/lib.rs`
-as it stands.
+`cotj verify` streams the log in one pass in tile order and keeps O(log n) tree state.
+Measured peak RSS (debug build, records checked, locally generated logs of real records,
+`/usr/bin/time`-equivalent child peak via `getrusage`): the collecting pass took 90 MiB at
+200k records and 442 MiB at 1M records; the streamed pass takes 11 MiB at both sizes
+(1M with `--skip-records`: 11 MiB). Output is byte-identical to the collecting pass on the
+same logs, good and damaged alike.
 
-Per-record state today:
+How it streams (`crates/verify/src/lib.rs`, one pass, findings bucketed per check and
+emitted in the old check order so the report is unchanged):
 
-- `Run::bundles` (`crates/verify/src/lib.rs:680`) collects **every entry of the log**
-  into one `Vec<Vec<u8>>` (`entries`). At 1M records that is the whole log in memory.
-- `Run::rebuild` builds a `journal::Tree` (`:648`) holding **every complete-subtree
-  hash at every level** (`levels[k][j]`, `crates/journal/src/merkle.rs`): ~2 hashes per
-  leaf across all levels.
-- `Run::sequences` (`:879`) keeps `seen: BTreeMap<Space, BTreeMap<u64, usize>>` — one
-  entry **per record** (producer_seq → leaf index) — plus the findings/gaps/conflicts
-  vectors in `Report`, which grow with the number of distinct problems (bounded by the
-  log in the worst case, in practice by the number of gaps/repeats).
+- Level 0 tiles and entry bundles are read window by window — one tile (≤256 hashes) and
+  one bundle at a time, never the whole log (`Source::read` per file, as before). Each entry
+  is hashed and compared with its leaf hash as its window streams by, and each leaf hash is
+  folded into a `journal::Frontier` (`crates/journal/src/merkle.rs`): one complete-subtree
+  hash per set bit of the current size, the fold `Tree::append_leaf_hash` performs restricted
+  to the frontier. `Tree` itself is unchanged for its other callers. The root at each signed
+  size is captured when the stream's count reaches it (the signed sizes are known up front),
+  which answers both the target `root_mismatch` and every older checkpoint's prefix (`fork`)
+  check; the root is recombined from the frontier parts by the same split recursion as
+  `Tree::mth` (a plain left fold of the parts is not the RFC 6962 root at non-power-of-two
+  sizes).
+- Every other tile and bundle a checkpoint needs is judged at the moment its last hash or
+  entry has streamed by: a needed hash tile is compared against its own buffered hashes
+  (≤256), an older-width entry bundle is re-encoded from the current window's slice only.
+  Stray tiles are judged the same way, in path order, with the staged-source loosening
+  unchanged (beyond-coverage tiles of a staged source are `pending_tile` lines, per-size
+  checkpoints above `checkpoint` are `signing_incomplete` notes, rollback from version
+  history only).
 
-What could be streamed in one pass, in tile order, with O(log n) tree state:
+Sequence checks stay exact, at the cost of one extra streamed read only when a repeat must
+be resolved (option (a) of the slice, two passes):
 
-- The Merkle root and every tile check need only a bounded stack of subtree hashes: as
-  leaves stream in order (level-0 tile by tile), complete subtrees are folded as they
-  finish, exactly as `Tree::append_leaf_hash` folds them — but retaining only the
-  frontier (one hash per set bit of the current size, O(log n) hashes), not every
-  level's full vector. With the Signed-checkpoint sizes known up front (there are few),
-  each size's root can be captured when the stream's count reaches it, which also
-  covers `root_at` / older-checkpoint prefix checks without retaining the tree.
-- `entry_hashes` streams naturally with the same fold: hash each entry as its bundle is
-  read and compare with the leaf hash being folded.
-- `other_tiles` / stray-tile checks need, per tile, only that tile's bytes compared
-  against the hash computed from the frontier at the moment the tile's last leaf has
-  streamed by — one tile (≤256 hashes, 8 KiB) at a time, plus the entry-bundle slice
-  for that tile's range. (Bundles for older partial widths are prefixes of the same
-  entries; they can be re-encoded from the streamed slice for that window only.)
+- Pass 1 (the streamed pass above) keeps, per (producer, service) space, only the present
+  numbers as merged ranges, the declared `evidence_lost` gap ranges, and the
+  `recorded_gaps`/`conflicts` lines. A repeat is a number already inside a range; a gap is
+  what the ranges plus the declared gaps leave uncovered below the per-space maximum —
+  range arithmetic, never one entry per number. Memory is O(spaces + present-ranges +
+  problems): one range per space when a producer's numbers arrive in order.
+- Only if a repeat was found, pass 2 re-streams the bundles once to resolve the first leaf
+  index each repeat names (a needed repeat has its first copy somewhere earlier in the log).
+  For a directory source that is plain file re-reads; for an object-store source it is a
+  second set of GETs over the covered bundles — one extra streaming read of the covered
+  bundles per verify run that finds a repeat, no writes, and no second read at all on a
+  repeat-free log.
+- With `--skip-records` no record pass runs, exactly as before, and the streamed tree pass
+  above still works over opaque entries.
 
-What is NOT possible in one pass without extra state (the cost):
-
-- **Sequence-gap and duplicate detection** (`sequences`): records arrive in leaf order,
-  not producer order, and a late record may fill a gap. One pass with bounded state can
-  keep, per (producer, service) space, only: the maximum seq seen, a count, the set of
-  declared gap ranges (small), and — for duplicates — nothing exact. Exact duplicate
-  detection ("sequence X seen at entries i and j") and "every number in 1..=max present
-  or gap-declared" both need the full set of seen numbers per space in the worst case:
-  a gap can only be certified missing once the maximum is known, which is the end of
-  the stream. Keeping that set is O(records) — the current `seen` map. A constant-memory
-  variant must give something up: e.g. two passes (pass 1: per-space maximum + declared
-  gaps; pass 2: re-stream and check presence below the known maximum — still needs a
-  seen-set, or a Bloom-filter-style structure with false positives), or accept
-  probabilistic duplicate detection. Per-producer maxima alone (the brief's example)
-  cost O(spaces) and catch *trailing* gaps but not interior holes.
-- `Report` itself (findings, recorded gaps, conflicts, pending tiles) is O(problems);
-  streaming the *checks* does not bound the *report* unless findings are also streamed
-  to the caller. The CLI already prints line-by-line; a streaming verify would emit
-  findings as it goes.
-
-So: tree/tile/entry-hash verification is streamable to O(log n) + O(tile); sequence
-verification is the part that costs O(records) — or a second pass / an approximate
-structure — and that is where the 463 MiB actually lives at 1M records.
+What is still O(problems): the `Report` itself (findings, recorded gaps, conflicts, pending
+tiles) grows with the number of distinct problems found — streaming the checks does not
+bound the report, and the CLI prints it line by line as before. On a consistent log the
+report is empty and verify's memory does not grow with the log.
