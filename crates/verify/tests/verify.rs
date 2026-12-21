@@ -1644,3 +1644,93 @@ fn the_bundles_are_read_once_unless_a_repeat_must_be_resolved() {
         "the repeat costs one extra streamed read"
     );
 }
+
+// ---- review fixes: stray-tile coverage bounds and the third repeat ----
+
+/// A stray tile whose leaf range does not fit in a `u64` (a full level-7 tile at index 0
+/// spans exactly 2^64 leaves; a level-0 tile at index 2^56 wraps to leaf 0; an entry bundle
+/// at a huge index) is beyond coverage, never a panic and never an alias of an in-coverage
+/// tile: the baseline `hash_tile` simply found no such node and reported it beyond.
+#[test]
+fn a_stray_tile_whose_range_overflows_u64_is_beyond_coverage() {
+    use journal::tile::{Kind, TileId};
+    // a full level-7 tile at index 0: (0 * 256 + 256) * 2^56 == 2^64
+    let dir = golden("beyond-overflow-l7");
+    let p = dir.join("tile/7");
+    fs::create_dir_all(&p).unwrap();
+    fs::write(p.join("000"), vec![9u8; 256 * 32]).unwrap();
+    let r = tiles_report(&dir);
+    assert_eq!(r.reasons(), [TileBeyondCoverage], "{:?}", r.findings);
+    assert!(
+        r.findings[0].detail.contains("tile/7/000"),
+        "{}",
+        r.findings[0].detail
+    );
+    // a full level-0 tile at index 2^56, holding leaf hashes 0..256: wrapping arithmetic
+    // would alias it onto tile 0 and judge it by those hashes instead of beyond coverage
+    let dir = golden("beyond-overflow-l0");
+    let id = TileId {
+        kind: Kind::Hashes(0),
+        index: 1 << 56,
+        width: 256,
+    };
+    let p = dir.join(id.path());
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::copy(dir.join("tile/0/000"), &p).unwrap();
+    let r = tiles_report(&dir);
+    assert_eq!(r.reasons(), [TileBeyondCoverage], "{:?}", r.findings);
+    assert!(
+        r.findings[0].detail.contains(id.path().as_str()),
+        "{}",
+        r.findings[0].detail
+    );
+    // a full entry bundle at index 2^62: index * 256 overflows
+    let dir = golden("beyond-overflow-entries");
+    let id = TileId {
+        kind: Kind::Entries,
+        index: 1 << 62,
+        width: 256,
+    };
+    let p = dir.join(id.path());
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::write(&p, b"\0\x01x").unwrap();
+    let r = tiles_report(&dir);
+    assert_eq!(r.reasons(), [TileBeyondCoverage], "{:?}", r.findings);
+    assert!(
+        r.findings[0].detail.contains(id.path().as_str()),
+        "{}",
+        r.findings[0].detail
+    );
+}
+
+/// A sequence seen three times: the baseline kept the previous entry's index in its `seen`
+/// slot (updated on every hit), so the findings name entries 1 and 2, then 2 and 3 — not
+/// the first entry both times.
+#[test]
+fn a_sequence_repeated_three_times_names_the_previous_entry_each_time() {
+    let dir = record_log(
+        "seq-repeat3",
+        &[
+            verdict("svc.a", 1),
+            verdict("svc.a", 2),
+            verdict("svc.a", 2),
+            verdict("svc.a", 2),
+            verdict("svc.a", 3),
+        ],
+    );
+    let r = report_of(&dir);
+    assert_eq!(
+        r.reasons(),
+        [ProducerSeqRepeat, ProducerSeqRepeat],
+        "{:?}",
+        r.findings
+    );
+    assert_eq!(
+        r.findings[0].detail,
+        "producer r service \"svc.a\": sequence 2 at entries 1 and 2"
+    );
+    assert_eq!(
+        r.findings[1].detail,
+        "producer r service \"svc.a\": sequence 2 at entries 2 and 3"
+    );
+}

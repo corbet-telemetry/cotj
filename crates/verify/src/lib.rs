@@ -758,10 +758,11 @@ impl Run<'_> {
                 continue;
             }
             match id.kind {
-                Kind::Hashes(level) => {
-                    let span = 1u64 << (8 * u32::from(level));
-                    let end = (id.index * TILE_WIDTH + u64::from(id.width)) * span;
-                    if end <= size {
+                Kind::Hashes(_) => {
+                    // Checked, not plain: a full level-7 tile spans 2^64 leaves and a huge
+                    // index wraps onto leaf 0; both are beyond coverage (the baseline found
+                    // no such node), never a panic or an alias of an in-coverage tile.
+                    if matches!(tile_end_leaves(&id), Some(end) if end <= size) {
                         stray_watches.push(Watch {
                             id,
                             path: path.clone(),
@@ -772,7 +773,7 @@ impl Run<'_> {
                     }
                 }
                 Kind::Entries => {
-                    if id.index * TILE_WIDTH + u64::from(id.width) <= size {
+                    if matches!(tile_end_leaves(&id), Some(end) if end <= size) {
                         stray_entry.push((path.clone(), id));
                     } else {
                         stray_out.insert(path.clone(), StrayOutcome::Beyond);
@@ -934,11 +935,15 @@ impl Run<'_> {
                         seq.observe(i, entry);
                     }
                 }
+                // `i` is a leaf index and `at` a node index at the completed node's level,
+                // so each watch is matched in its own domain: the node range (span 1 at the
+                // tile's level — multiplying by the span here left every level > 0 needed
+                // tile unfilled). A range that does not fit in a `u64` matches nothing.
                 for watches in [&mut needed_watches, &mut stray_watches] {
                     for watch in watches.iter_mut() {
                         if watch.id.kind == Kind::Hashes(0)
-                            && watch.id.index * TILE_WIDTH <= i
-                            && i < watch.id.index * TILE_WIDTH + u64::from(watch.id.width)
+                            && tile_node_range(&watch.id)
+                                .is_some_and(|(start, end)| start <= i && i < end)
                         {
                             watch.buf.push(*h);
                         }
@@ -951,8 +956,8 @@ impl Run<'_> {
                     for watches in [&mut needed_watches, &mut stray_watches] {
                         for watch in watches.iter_mut() {
                             if watch.id.kind == Kind::Hashes(level as u8)
-                                && watch.id.index * TILE_WIDTH <= at
-                                && at < watch.id.index * TILE_WIDTH + u64::from(watch.id.width)
+                                && tile_node_range(&watch.id)
+                                    .is_some_and(|(start, end)| start <= at && at < end)
                             {
                                 watch.buf.push(node);
                             }
@@ -1178,6 +1183,11 @@ impl Run<'_> {
             }
         }
         if !wanted.is_empty() {
+            // Each repeat names the previous occurrence (the baseline kept the last seen index
+            // in its slot, updating it on every hit), so the event whose `second` is this
+            // occurrence is the one to resolve, and the sighting before it becomes the
+            // `first` for the next repeat of the same number.
+            let mut last_seen: BTreeMap<(Space, u64), usize> = BTreeMap::new();
             for id in tile::all_for_size(size)
                 .into_iter()
                 .filter(|t| t.kind == Kind::Entries)
@@ -1201,18 +1211,21 @@ impl Run<'_> {
                         .is_some_and(|ns| ns.contains(&rec.producer_seq.get()))
                     {
                         let at = (id.index * TILE_WIDTH) as usize + j;
+                        let key = (space.clone(), rec.producer_seq.get());
+                        let previous = last_seen.insert(key.clone(), at);
                         for event in &mut seq.events {
                             if let SeqEvent::Repeat {
                                 first,
                                 space: s2,
                                 seq: n2,
-                                ..
+                                second,
                             } = event
                                 && first.is_none()
+                                && *second == at
                                 && s2 == &space
                                 && *n2 == rec.producer_seq.get()
                             {
-                                *first = Some(at);
+                                *first = previous;
                             }
                         }
                     }
@@ -1311,6 +1324,34 @@ impl Run<'_> {
         out.dedup();
         Ok(out)
     }
+}
+
+/// The `[start, end)` node range a tile covers at its own level: `index * TILE_WIDTH` ..
+/// `+ width`. `None` when it does not fit in a `u64` — a huge index must never wrap onto node
+/// 0 (or leaf 0 at level 0) and alias an in-coverage tile.
+fn tile_node_range(id: &TileId) -> Option<(u64, u64)> {
+    let start = id.index.checked_mul(TILE_WIDTH)?;
+    Some((start, start.checked_add(u64::from(id.width))?))
+}
+
+/// The `[start, end)` leaf range a tile covers: its node range, each node spanning
+/// `2^(8 * level)` leaves (level-0 nodes and entry bundles span one leaf). `None` when either
+/// bound does not fit in a `u64` — a full level-7 tile at index 0 spans exactly 2^64 leaves,
+/// beyond any `size` a checkpoint can name.
+fn tile_leaf_range(id: &TileId) -> Option<(u64, u64)> {
+    let span = 1u64.checked_shl(
+        8 * u32::from(match id.kind {
+            Kind::Hashes(level) => level,
+            Kind::Entries => 0,
+        }),
+    )?;
+    let (start, end) = tile_node_range(id)?;
+    Some((start.checked_mul(span)?, end.checked_mul(span)?))
+}
+
+/// The leaf just past a tile's last leaf, or `None` when it does not fit in a `u64`.
+fn tile_end_leaves(id: &TileId) -> Option<u64> {
+    tile_leaf_range(id).map(|(_, end)| end)
 }
 
 /// One (producer, service) sequence space: producer name, service.
@@ -1455,7 +1496,13 @@ impl SeqPass {
             }
             Some((a, b)) if seq == b + 1 => {
                 ranges.remove(&a);
-                ranges.insert(a, seq);
+                // Coalesce with a following range too: bridging (1, 3, 2) must leave one
+                // range (1..=3), not two, or the map grows one range per record.
+                if let Some(c) = ranges.remove(&(seq + 1)) {
+                    ranges.insert(a, c);
+                } else {
+                    ranges.insert(a, seq);
+                }
             }
             _ => {
                 // Merge with a following range starting at seq + 1, if any.
@@ -1573,6 +1620,121 @@ mod tests {
                 "last {last}: read {read} of {old_count} old keys"
             );
         }
+    }
+
+    /// The leaf range of a tile: ordinary ids convert plainly, and the ones whose range does
+    /// not fit in a `u64` (a full level-7 tile at index 0 spans 2^64 leaves; a huge index
+    /// wraps) come back as `None` instead of wrapping onto leaf 0.
+    #[test]
+    fn a_tile_range_that_overflows_u64_is_none_not_a_wrap() {
+        let cases: Vec<(TileId, Option<(u64, u64)>)> = vec![
+            (
+                TileId {
+                    kind: Kind::Hashes(0),
+                    index: 2,
+                    width: 88,
+                },
+                Some((2 * 256, 2 * 256 + 88)),
+            ),
+            (
+                TileId {
+                    kind: Kind::Hashes(1),
+                    index: 1,
+                    width: 2,
+                },
+                Some((65_536, 66_048)), // one level-1 node spans 256 leaves; widths 2
+            ),
+            (
+                TileId {
+                    kind: Kind::Hashes(7),
+                    index: 0,
+                    width: 256,
+                },
+                None,
+            ),
+            (
+                TileId {
+                    kind: Kind::Hashes(0),
+                    index: 1 << 56,
+                    width: 256,
+                },
+                None,
+            ),
+            (
+                TileId {
+                    kind: Kind::Entries,
+                    index: 1 << 62,
+                    width: 256,
+                },
+                None,
+            ),
+            (
+                TileId {
+                    kind: Kind::Entries,
+                    index: u64::MAX / 256,
+                    width: 256,
+                },
+                None,
+            ),
+        ];
+        for (id, want) in &cases {
+            assert_eq!(tile_leaf_range(id), *want, "{id:?}");
+            assert_eq!(tile_end_leaves(id), want.map(|(_, end)| end), "{id:?}");
+        }
+    }
+
+    /// Bridging out-of-order numbers coalesce into one present-range (1, 3, 2 leaves 1..=3,
+    /// then 5, 4 grows it to 1..=5), so the streamed sequence bookkeeping stays one range
+    /// per space for an in-order producer rather than one range per record; a repeat inside
+    /// the bridged range is still a repeat.
+    #[test]
+    fn bridging_observations_coalesce_into_one_range() {
+        use journal::record::{Body, Hex32, Producer, Schema, Text, Verdict, VerdictWord};
+        use journal::record::{Ident, JsInt, Nanos};
+        fn verdict_bytes(seq: u64) -> Vec<u8> {
+            Record {
+                schema: Schema,
+                producer: Producer::R,
+                producer_seq: JsInt::new(seq).expect("a small sequence number"),
+                service: Ident::new("svc.a").expect("a valid ident"),
+                at_ns: Nanos(1_766_102_400_000_000_000 + seq),
+                recorded_at_ns: Nanos(1_766_102_400_500_000_000 + seq),
+                refs: vec![],
+                body: Body::Verdict(Verdict {
+                    from: None,
+                    to: VerdictWord::Healthy,
+                    reason: Text::new("first").expect("a valid text"),
+                    generation: Hex32(Hash([1; 32])),
+                }),
+            }
+            .canonical_bytes()
+            .expect("a verdict record serialises")
+        }
+        let mut pass = SeqPass::default();
+        for (i, seq) in [1u64, 3, 2, 5, 4].iter().enumerate() {
+            pass.observe(i as u64, &verdict_bytes(*seq));
+        }
+        assert_eq!(pass.events.len(), 0, "{:?}", pass.events.len());
+        let ranges: Vec<(u64, u64)> = pass
+            .present
+            .values()
+            .next()
+            .expect("one space was observed")
+            .iter()
+            .map(|(&a, &b)| (a, b))
+            .collect();
+        assert_eq!(ranges, [(1, 5)]);
+        // a number inside the bridged range is a repeat naming the previous sighting
+        pass.observe(5, &verdict_bytes(3));
+        assert_eq!(pass.events.len(), 1);
+        assert!(matches!(
+            &pass.events[0],
+            SeqEvent::Repeat {
+                seq: 3,
+                second: 5,
+                ..
+            }
+        ));
     }
 
     /// Across the depth boundary the plain `start-after` is wrong (`x001/x000/000` sorts before

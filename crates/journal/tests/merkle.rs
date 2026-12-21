@@ -502,7 +502,8 @@ fn hash_hex_roundtrip() {
 
 /// The streaming frontier folds to the same roots as `Tree` at every size, and hands back the
 /// tile-height subtree hashes in the same order `Tree::node` exposes them. Sizes run past two
-/// full tile heights (256 leaves each) so cascades at heights 8 and 16 both occur.
+/// full tile heights (256 leaves each) so cascades at height 8 occur; height 16 would need
+/// 65,536 leaves and is not exercised here.
 #[test]
 fn the_frontier_folds_to_the_same_roots_and_nodes_as_the_tree() {
     let mut tree = Tree::new();
