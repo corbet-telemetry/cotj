@@ -1102,7 +1102,6 @@ dependencies = [
  "sha2",
  "store",
  "upload",
- "ureq",
 ]
 
 [[package]]

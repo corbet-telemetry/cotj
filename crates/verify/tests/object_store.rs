@@ -2,9 +2,10 @@
 //!
 //! Every case runs over the in-memory fake, and again over a real S3-compatible server (MinIO,
 //! started locally with versioning and a compliance-mode object lock) when `COT_MINIO_BIN` names
-//! its binary; without it the MinIO runs are skipped. The server listens on localhost only, its
-//! data directory is inside the build's temporary directory, and its credentials are made up
-//! here. Nothing in this file contacts anything else.
+//! its binary; without it the MinIO runs are skipped. The tests share one server, each under a
+//! prefix of its own. It listens on localhost only, with its web console off, its data directory
+//! is inside the build's temporary directory, and its credentials are made up here. Nothing in
+//! this file contacts anything else.
 
 #![allow(clippy::unwrap_used)]
 
@@ -15,10 +16,12 @@ use journal::record::{
 use journal::tile;
 use sha2::{Digest, Sha256};
 use std::fs;
+use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 use store::FsLog;
 use upload::{
@@ -182,111 +185,124 @@ fn free_port() -> u16 {
 }
 
 impl Minio {
-    fn start(name: &str) -> Option<Minio> {
+    /// The server every test of this program shares, or `None` when `COT_MINIO_BIN` is not set.
+    /// The tests run side by side, so a server per test means servers started side by side, and
+    /// a port that one start has probed and released can be taken by another before the first
+    /// one's server binds it. One server at a time cannot meet that.
+    fn shared() -> Option<Arc<Minio>> {
+        static SERVER: Mutex<Weak<Minio>> = Mutex::new(Weak::new());
         let bin = std::env::var("COT_MINIO_BIN").ok()?;
-        // `free_port` probes then drops the listener, so a parallel test (or any process)
-        // can take the port before our server binds: our server then exits at once and
-        // the health check answers from the stranger, whose bucket already exists
-        // (409 BucketAlreadyOwnedByYou) or whose lock config differs. That is a startup
-        // race on the runner, not a product failure: retry on fresh ports with a fresh
-        // data dir, keeping every assertion. A server that stays up but never readies
-        // still fails below.
-        static START_ATTEMPT: AtomicUsize = AtomicUsize::new(0);
-        for _attempt in 0..5 {
-            let attempt = START_ATTEMPT.fetch_add(1, Ordering::SeqCst);
-            let dir = scratch(&format!("minio-{name}-{attempt}"));
-            let (port, console) = (free_port(), free_port());
-            let log = fs::File::create(dir.join("minio.log")).unwrap();
-            let mut child = Command::new(&bin)
-                .arg("server")
-                .arg(dir.join("data"))
-                .arg("--address")
-                .arg(format!("127.0.0.1:{port}"))
-                .arg("--console-address")
-                .arg(format!("127.0.0.1:{console}"))
-                .env("MINIO_ROOT_USER", ACCESS)
-                .env("MINIO_ROOT_PASSWORD", SECRET)
-                .stdout(Stdio::from(log.try_clone().unwrap()))
-                .stderr(Stdio::from(log))
-                .spawn()
-                .unwrap();
-            let agent = ureq::Agent::new_with_defaults();
-            let up = Instant::now();
-            let mut dead = false;
-            while agent
-                .get(&format!("http://127.0.0.1:{port}/minio/health/ready"))
-                .call()
-                .is_err()
-            {
-                if matches!(child.try_wait(), Ok(Some(_))) {
-                    dead = true;
-                    break;
-                }
+        // a test that panicked while starting must show its own message, not a poisoned lock
+        let mut server = SERVER.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(running) = server.upgrade() {
+            return Some(running);
+        }
+        let started = Arc::new(Minio::start(&bin));
+        *server = Arc::downgrade(&started);
+        Some(started)
+    }
+
+    /// Starts a server and makes its bucket.
+    fn start(bin: &str) -> Minio {
+        // A port is free when probed, not reserved: a program outside this one can still take
+        // it, and then our server says so and exits. Only that is worth another port.
+        for _ in 0..3 {
+            if let Some(server) = Minio::start_on(bin, free_port()) {
+                server.make_bucket();
+                return server;
+            }
+        }
+        panic!("MinIO found its port taken three times")
+    }
+
+    /// A server on this port, or `None` when the port is taken. What answers on a port proves
+    /// nothing about whose it is, so the server counts as up only when our own process says
+    /// that it serves there.
+    fn start_on(bin: &str, port: u16) -> Option<Minio> {
+        static STARTS: AtomicUsize = AtomicUsize::new(0);
+        let dir = scratch(&format!("minio-{}", STARTS.fetch_add(1, Ordering::SeqCst)));
+        let said = dir.join("minio.log");
+        let log = fs::File::create(&said).unwrap();
+        let child = Command::new(bin)
+            .arg("server")
+            .arg(dir.join("data"))
+            .arg("--address")
+            .arg(format!("127.0.0.1:{port}"))
+            .env("MINIO_ROOT_USER", ACCESS)
+            .env("MINIO_ROOT_PASSWORD", SECRET)
+            // no web console: the tests never use it, and it is a second port that answers
+            // 200 to any health check and 400 to any S3 request
+            .env("MINIO_BROWSER", "off")
+            .stdout(Stdio::from(log.try_clone().unwrap()))
+            .stderr(Stdio::from(log))
+            .spawn()
+            .unwrap();
+        // from here on, dropping `server` ends the process, also when a check below fails
+        let mut server = Minio {
+            child,
+            port,
+            next: AtomicUsize::new(0),
+        };
+        let serving = format!("API: http://127.0.0.1:{port}");
+        let up = Instant::now();
+        loop {
+            // asked before the log is read, so that the log of an ended process is complete
+            let ended = server.child.try_wait().unwrap();
+            let text = String::from_utf8_lossy(&fs::read(&said).unwrap()).into_owned();
+            if let Some(status) = ended {
                 assert!(
-                    up.elapsed() < Duration::from_secs(60),
-                    "MinIO did not start"
+                    text.contains("port is already in use"),
+                    "MinIO ended ({status}): {text}"
                 );
-                std::thread::sleep(Duration::from_millis(100));
+                return None;
             }
-            if dead {
-                let _ = child.kill();
-                let _ = child.wait();
-                continue;
+            if text.contains(&serving) {
+                return Some(server);
             }
-            // A stranger may have answered the health check after our server exited:
-            // only a live child of ours owns this port now.
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                let _ = child.kill();
-                let _ = child.wait();
-                continue;
-            }
-            let server = Minio {
-                child,
-                port,
-                next: AtomicUsize::new(0),
-            };
-            let admin = server.store("");
-            // the health check answers a little before the server takes requests: retry while it
-            // says "not initialized" (503)
-            let r = loop {
-                let r = admin
-                    .request(
-                        "PUT",
-                        None,
-                        &[],
-                        &[("x-amz-bucket-object-lock-enabled".into(), "true".into())],
-                        &[],
-                    )
-                    .unwrap();
-                if r.status != 503 {
-                    break r;
-                }
-                assert!(
-                    up.elapsed() < Duration::from_secs(60),
-                    "MinIO did not initialize"
-                );
-                std::thread::sleep(Duration::from_millis(100));
-            };
-            if r.status == 409 {
-                // Another server owns the bucket on this port (see above): retry fresh.
-                drop(server);
-                continue;
-            }
-            assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
-            let lock = br#"<ObjectLockConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>COMPLIANCE</Mode><Days>1</Days></DefaultRetention></Rule></ObjectLockConfiguration>"#;
+            assert!(
+                up.elapsed() < Duration::from_secs(60),
+                "MinIO did not start: {text}"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// The bucket, with versioning and a default compliance-mode object lock.
+    fn make_bucket(&self) {
+        let admin = self.store("");
+        let up = Instant::now();
+        // it may serve before it takes writes: retry while it says "not initialized" (503)
+        let r = loop {
             let r = admin
                 .request(
                     "PUT",
                     None,
-                    &[("object-lock".into(), String::new())],
                     &[],
-                    lock,
+                    &[("x-amz-bucket-object-lock-enabled".into(), "true".into())],
+                    &[],
                 )
                 .unwrap();
-            assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
-            return Some(server);
-        }
-        panic!("MinIO did not start on a free port after 5 attempts")
+            if r.status != 503 {
+                break r;
+            }
+            assert!(
+                up.elapsed() < Duration::from_secs(60),
+                "MinIO did not initialize"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        let lock = br#"<ObjectLockConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>COMPLIANCE</Mode><Days>1</Days></DefaultRetention></Rule></ObjectLockConfiguration>"#;
+        let r = admin
+            .request(
+                "PUT",
+                None,
+                &[("object-lock".into(), String::new())],
+                &[],
+                lock,
+            )
+            .unwrap();
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
     }
 
     /// A store under a prefix of its own, so cases do not meet.
@@ -316,9 +332,29 @@ impl Drop for Minio {
 /// Runs `case` over the fake, and over MinIO when it is available.
 fn on_every_store(name: &str, case: impl Fn(&dyn Fn() -> Box<dyn ObjectStore>, &str)) {
     case(&|| Box::new(MemStore::new()), &format!("{name}-mem"));
-    if let Some(minio) = Minio::start(name) {
+    if let Some(minio) = Minio::shared() {
         case(&|| Box::new(minio.fresh()), &format!("{name}-minio"));
     }
+}
+
+/// A port somebody else holds is reported as taken, whoever answers on it: the stranger here
+/// says 200 to everything, as another server's web console does to the health check.
+#[test]
+fn a_port_that_somebody_else_answers_on_is_not_our_server() {
+    let Ok(bin) = std::env::var("COT_MINIO_BIN") else {
+        return;
+    };
+    let stranger = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = stranger.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in stranger.incoming() {
+            let mut stream = stream.unwrap();
+            let _ = stream.read(&mut [0; 4096]);
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+        }
+    });
+    assert!(Minio::start_on(&bin, port).is_none());
 }
 
 // ---- the cases of the J4 row ----
@@ -900,7 +936,7 @@ impl ObjectStore for Counting<'_> {
 /// The command line reads the store too: exit 0 on the uploaded log, and 1 once a tile is altered.
 #[test]
 fn the_command_line_reads_the_object_store() {
-    let Some(minio) = Minio::start("cli") else {
+    let Some(minio) = Minio::shared() else {
         return;
     };
     let mut local = Local::new("cli");
@@ -951,7 +987,7 @@ fn the_command_line_reads_the_object_store() {
 /// key cannot be deleted by the credential that wrote it (cut 3, Open 3).
 #[test]
 fn the_server_keeps_every_version_locked() {
-    let Some(minio) = Minio::start("lock") else {
+    let Some(minio) = Minio::shared() else {
         return;
     };
     let remote = minio.store("lock-log");
@@ -1002,7 +1038,7 @@ fn the_server_keeps_every_version_locked() {
 /// verbatim for both consistent and inconsistent runs, and writes nothing when no checkpoint exists.
 #[test]
 fn the_command_line_writes_verify_result_to_minio() {
-    let Some(minio) = Minio::start("write-result") else {
+    let Some(minio) = Minio::shared() else {
         return;
     };
     let mut local = Local::new("cli-res");

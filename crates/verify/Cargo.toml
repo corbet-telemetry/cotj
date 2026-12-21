@@ -18,5 +18,4 @@ serde_json_canonicalizer = "0.4"
 [dev-dependencies]
 store = { path = "../store" }
 sha2 = "0.11"
-ureq = "3"
 jsonschema = { version = "0.67", default-features = false }
