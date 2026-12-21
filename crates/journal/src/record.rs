@@ -442,7 +442,14 @@ pub struct Decision {
     pub actor: Ident,
     /// What was decided (declared text).
     pub decided: Text,
-    /// The incident id.
+    /// The incident id, derived as `<service>#<first_index>`: this record's `service` (the
+    /// episode's service key), then `#`, then the decimal leaf index of the episode's first
+    /// non-healthy verdict. `episode_sealed`'s id is derived likewise from its own service and
+    /// `first_index` (no field exists there). The first index is known when the episode opens,
+    /// so `decide` needs no look-ahead. [`Record::validate`] checks only this shape: it is a
+    /// pure per-record check (also used by intake before append), so it does not — and must not
+    /// — check across records that `first_index` points at an actual non-healthy verdict or
+    /// that the episode is open; that would need log state `validate` deliberately does not have.
     pub incident_id: Ident,
     /// Opens or closes it.
     pub effect: IncidentEffect,
@@ -636,6 +643,27 @@ impl Record {
             Body::Conflict(c) if c.original_hash == c.conflicting_hash => Err(
                 RecordError::Invalid("a conflict needs two different records"),
             ),
+            Body::Decision(d) => {
+                // `<service>#<first_index>`: split at the last `#`. Service keys contain no `#`
+                // today (`corbet.cot.<producer>@<environment>`); requiring the head to equal
+                // this record's service exactly makes the last-`#` split strict, since a `#`
+                // inside the head would fail that equality.
+                let valid = d.incident_id.as_str().rsplit_once('#').map(|(head, tail)| {
+                    head == self.service.as_str() && {
+                        !tail.is_empty()
+                            && tail.bytes().all(|b| b.is_ascii_digit())
+                            && (tail == "0" || !tail.starts_with('0'))
+                            && tail.parse::<u64>().is_ok_and(|v| v <= MAX_JS_INT)
+                    }
+                });
+                if valid == Some(true) {
+                    Ok(())
+                } else {
+                    Err(RecordError::Invalid(
+                        "decision incident_id is not <service>#<first_index>",
+                    ))
+                }
+            }
             _ => Ok(()),
         }
     }

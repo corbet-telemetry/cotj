@@ -443,6 +443,70 @@ fn accepts_the_boundaries() {
 }
 
 #[test]
+fn decision_incident_id_rule() {
+    let service = {
+        let v: serde_json::Value = serde_json::from_slice(&golden("decision")).unwrap();
+        v["service"].as_str().unwrap().to_string()
+    };
+    // accepted: leaf index 0, the episode_sealed golden's last_index, and the JS bound
+    for tail in ["0", "140"] {
+        let bytes = mutate("decision", |v| {
+            v["incident_id"] = format!("{service}#{tail}").into();
+        });
+        let rec = Record::parse(&bytes).unwrap_or_else(|e| panic!("{tail}: {e}"));
+        assert_eq!(rec.canonical_bytes().unwrap(), bytes, "{tail} round-trip");
+        assert!(rec.validate().is_ok(), "{tail} validate");
+    }
+    let bytes = mutate("decision", |v| {
+        v["incident_id"] = format!("{service}#{MAX_JS_INT}").into();
+    });
+    assert!(Record::parse(&bytes).is_ok(), "MAX_JS_INT tail");
+
+    // refused: every other shape, by parse and by validate, with the one static message
+    let refused_ids = [
+        "inc-3".to_string(),
+        format!("{service}#"),
+        format!("{service}#x"),
+        format!("{service}#01"),
+        format!("{service}#{}", MAX_JS_INT + 1),
+        format!("{service}#18446744073709551616"),
+        "other.service@production#0".to_string(),
+        format!("{service}#0#1"),
+        service.clone(),
+        "#0".to_string(),
+        "#".to_string(),
+    ];
+    for bad_id in &refused_ids {
+        let bytes = mutate("decision", |v| {
+            let id = bad_id.clone();
+            v["incident_id"] = id.into();
+        });
+        match Record::parse(&bytes) {
+            Err(RecordError::Invalid(msg)) => {
+                assert_eq!(
+                    msg, "decision incident_id is not <service>#<first_index>",
+                    "{bad_id}"
+                )
+            }
+            other => panic!("accepted by parse: {bad_id}: {other:?}"),
+        }
+        let mut rec = Record::parse(&golden("decision")).unwrap();
+        if let Body::Decision(d) = &mut rec.body {
+            d.incident_id = ident(bad_id);
+        }
+        assert!(
+            matches!(
+                rec.validate(),
+                Err(RecordError::Invalid(
+                    "decision incident_id is not <service>#<first_index>"
+                ))
+            ),
+            "accepted by validate: {bad_id}"
+        );
+    }
+}
+
+#[test]
 fn refuses_what_is_not_canonical() {
     let canon = golden("verdict");
     // whitespace

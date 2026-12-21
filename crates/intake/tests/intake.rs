@@ -11,8 +11,8 @@ use intake::wire::REQUEST;
 use intake::{Config, Intake, Moment, Outcome};
 use journal::note::{Checkpoint, Ed25519Signer, Verifier, origin};
 use journal::record::{
-    Alert, AlertEvent, Body, Hex32, Ident, JsInt, Nanos, Producer, Record, Schema, Text, Verdict,
-    VerdictWord,
+    Alert, AlertEvent, Body, Decision, Hex32, Ident, IncidentEffect, JsInt, Nanos, Producer,
+    Record, Schema, Text, Verdict, VerdictWord,
 };
 use journal::{Hash, MAX_RECORD_BYTES};
 use serde_json::{Value, json};
@@ -685,6 +685,59 @@ fn what_the_writer_does_not_take_is_refused_by_name() {
         ]
     );
     assert_eq!(entries(&intake), [svc(1)]);
+}
+
+#[test]
+fn a_decision_with_a_malformed_incident_id_is_refused_by_intake() {
+    let dir = scratch("refused-decision-incident");
+    let mut intake = open(&dir, at(0));
+    let service = "svc.a";
+    let bad = Record {
+        schema: Schema,
+        producer: Producer::Decide,
+        producer_seq: JsInt::new(1).unwrap(),
+        service: Ident::new(service).unwrap(),
+        at_ns: Nanos(1_766_102_400_000_000_000),
+        recorded_at_ns: Nanos(1_766_102_400_500_000_000),
+        refs: vec![],
+        body: Body::Decision(Decision {
+            actor: Ident::new("actor-17").unwrap(),
+            decided: Text::new("close after review").unwrap(),
+            incident_id: Ident::new("inc-3").unwrap(),
+            effect: IncidentEffect::Closes,
+        }),
+    };
+    // canonical_bytes refuses it too, so build the wire bytes without it
+    let bad_bytes = serde_json_canonicalizer::to_vec(&bad).unwrap();
+    let good = record(
+        Producer::Decide,
+        service,
+        2,
+        Body::Decision(Decision {
+            actor: Ident::new("actor-17").unwrap(),
+            decided: Text::new("close after review").unwrap(),
+            incident_id: Ident::new("svc.a#0").unwrap(),
+            effect: IncidentEffect::Closes,
+        }),
+    );
+    let a = intake.append(&[&bad_bytes, &good], at(1)).unwrap();
+    let reasons: Vec<_> = a
+        .outcomes
+        .iter()
+        .map(|o| match o {
+            Outcome::Refused { reason, detail } => {
+                assert!(
+                    detail.contains("decision incident_id is not <service>#<first_index>"),
+                    "{detail}"
+                );
+                *reason
+            }
+            Outcome::Appended { .. } => "appended",
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(reasons, ["bad_record", "appended"]);
+    assert_eq!(entries(&intake), [good]);
 }
 
 // ---- over the socket ----

@@ -25,7 +25,7 @@ recs["alert_acknowledged"] = {**common("alert","n",2), "alert_id":"a-100","event
 recs["alert_escalated"] = {**common("alert","n",3), "alert_id":"a-100","event":{"type":"escalated","to":"actor-2","after_s":900}}
 recs["level"] = {**common("level","q",5), "action":"grant","actor":"actor-17","level":2,"duration_s":3600,
   "sensitivity":"personal","grant_id":"g-5"}
-recs["decision"] = {**common("decision","decide",1), "actor":"actor-17","decided":"close after review","incident_id":"inc-3","effect":"closes"}
+recs["decision"] = {**common("decision","decide",1), "actor":"actor-17","decided":"close after review","incident_id":"corbet.cot.decide@production#0","effect":"closes"}
 recs["observed_elsewhere"] = {**common("observed_elsewhere","writer",12), "source":"relay","observation_hash":H("b")}
 recs["evidence_lost"] = {**common("evidence_lost","writer",13), "lost":{"store":"journal_evidence","hash":H("c")},
   "why":"expired","found_at_ns":"1766102400400000000"}
