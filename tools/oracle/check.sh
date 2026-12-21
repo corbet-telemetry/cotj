@@ -11,7 +11,10 @@ work=${TMPDIR:-/tmp}/oracle-check.$$
 trap 'rm -rf "$work" 2>/dev/null || true' EXIT
 mkdir -p "$work"
 # A module cache of our own: the shared one is read-only. Set COTJ_GOMODCACHE to keep it between runs.
-export GOMODCACHE=${COTJ_GOMODCACHE:-$work/gomod} GOFLAGS=-modcacherw
+# Bound the build's parallelism: a cold-cache `go build` compiles every dependency at once
+# (`-p` defaults to the core count, 32 on the runner), and that peak was SIGKILLed (137) on a
+# loaded runner while every Rust test had passed. The oracle is small; serial-ish is fast enough.
+export GOMODCACHE=${COTJ_GOMODCACHE:-$work/gomod} GOFLAGS="-modcacherw -p=2"
 # The Go in use is the one on PATH (nix pins it); never download a toolchain at run time.
 export GOTOOLCHAIN=local
 cd "$here"
