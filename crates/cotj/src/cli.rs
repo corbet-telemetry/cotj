@@ -159,6 +159,9 @@ struct SigningGapTracker {
     since: Option<(Duration, u64)>,
     /// Whether this outage has already had its `evidence_lost` record appended.
     recorded: bool,
+    /// The head size of the latest observation in this outage, for the
+    /// `signing_gap_recorded` line. Meaningless while there is no outage.
+    last_head_size: Option<u64>,
 }
 
 impl SigningGapTracker {
@@ -190,6 +193,41 @@ impl SigningGapTracker {
     fn observe_caught_up(&mut self) {
         self.since = None;
         self.recorded = false;
+    }
+
+    /// Record this outage's `evidence_lost` record if the bound has been reached:
+    /// observe the unsigned head at (`mono`, `wall_ns`); when the tracker says the
+    /// bound is met, `record` appends the record (under the caller's lock discipline)
+    /// and `out` gets the one `signing_gap_recorded`/`signing_gap_error` line. On
+    /// success the outage is marked recorded so later cycles in the same outage do
+    /// not append another. Shared by the signer-refused and no-signer branches of
+    /// the serve cycle, which record the same outage the same way.
+    fn maybe_record(
+        &mut self,
+        mono: Duration,
+        wall_ns: u64,
+        bound: Duration,
+        out: &mut dyn Write,
+        mut record: impl FnMut(u64) -> Result<u64, String>,
+    ) {
+        let Some(from_ns) = self.observe_unsigned(mono, wall_ns, bound) else {
+            return;
+        };
+        match record(from_ns) {
+            Ok(index) => {
+                self.mark_recorded();
+                if let Some(head_size) = self.last_head_size {
+                    let _ = writeln!(
+                        out,
+                        "signing_gap_recorded\tindex {index} head_size {head_size}"
+                    );
+                }
+            }
+            Err(e) => {
+                let _ = writeln!(out, "signing_gap_error\t{e}");
+            }
+        }
+        let _ = out.flush();
     }
 }
 
@@ -750,12 +788,13 @@ fn run_serve_inner(
                             signing_gap.observe_caught_up();
                         } else {
                             let now = now_moment(started);
-                            if let Some(from_ns) = signing_gap.observe_unsigned(
+                            signing_gap.last_head_size = Some(head_size);
+                            signing_gap.maybe_record(
                                 now.mono,
                                 now.wall_ns,
                                 cfg.signing_gap_bound,
-                            ) {
-                                let result = {
+                                out,
+                                |from_ns| {
                                     let mut g = lock(&shared);
                                     g.record_signing_gap(
                                         from_ns,
@@ -763,32 +802,21 @@ fn run_serve_inner(
                                         "checkpoint signing gap exceeded bound",
                                         now,
                                     )
-                                };
-                                match result {
-                                    Ok(index) => {
-                                        signing_gap.mark_recorded();
-                                        let _ = writeln!(
-                                            out,
-                                            "signing_gap_recorded\tindex {index} head_size {head_size}"
-                                        );
-                                    }
-                                    Err(e) => {
-                                        let _ = writeln!(out, "signing_gap_error\t{e}");
-                                    }
-                                }
-                                let _ = out.flush();
-                            }
+                                    .map_err(|e| e.to_string())
+                                },
+                            );
                         }
                     } else {
                         // No signer at all (`signer_state none`): records stay unsigned
                         // just the same, so the same bound and one record apply.
                         let now = now_moment(started);
-                        if let Some(from_ns) = signing_gap.observe_unsigned(
+                        signing_gap.last_head_size = Some(head_size);
+                        signing_gap.maybe_record(
                             now.mono,
                             now.wall_ns,
                             cfg.signing_gap_bound,
-                        ) {
-                            let result = {
+                            out,
+                            |from_ns| {
                                 let mut g = lock(&shared);
                                 g.record_signing_gap(
                                     from_ns,
@@ -796,21 +824,9 @@ fn run_serve_inner(
                                     "checkpoint signing gap exceeded bound",
                                     now,
                                 )
-                            };
-                            match result {
-                                Ok(index) => {
-                                    signing_gap.mark_recorded();
-                                    let _ = writeln!(
-                                        out,
-                                        "signing_gap_recorded\tindex {index} head_size {head_size}"
-                                    );
-                                }
-                                Err(e) => {
-                                    let _ = writeln!(out, "signing_gap_error\t{e}");
-                                }
-                            }
-                            let _ = out.flush();
-                        }
+                                .map_err(|e| e.to_string())
+                            },
+                        );
                     }
                 } else {
                     signing_gap.observe_caught_up();

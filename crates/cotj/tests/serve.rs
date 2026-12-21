@@ -1678,10 +1678,16 @@ fn peer_group_other_gid_closes_the_connecting_client_at_once() {
     let _ = writeln!(s, "{}", batch_line(&[verdict("svc.a", 1, "first")]));
     let mut r = BufReader::new(s.try_clone().unwrap());
     let mut line = String::new();
-    let n = r
-        .read_line(&mut line)
-        .expect("unauthorized peer must be closed, not answered");
-    assert_eq!(n, 0, "unauthorized peer got an answer: {line:?}");
+    // The refusal is a close with no answer. If the server closes while the
+    // client's write is still in flight, the read surfaces that close as a
+    // connection reset rather than a clean end of file; both are the same
+    // refusal (closed, never answered), so accept either.
+    match r.read_line(&mut line) {
+        Ok(0) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+        Ok(n) => panic!("unauthorized peer got an answer ({n} bytes): {line:?}"),
+        Err(e) => panic!("unauthorized peer read failed other than closed: {e}"),
+    }
     srv.kill("-TERM");
     let (_lines, code) = srv.finish();
     assert_eq!(code, 0);

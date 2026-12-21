@@ -86,58 +86,32 @@ pub fn run(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> u8 {
-    let mut args = args.iter().cloned();
+    let mut args = args.iter().cloned().peekable();
     let (mut origin, mut vkey, mut dir, mut check_records) = (None, None, None, true);
     let (mut endpoint, mut bucket, mut prefix, mut region) = (None, None, String::new(), None);
     let (mut dir_store, mut allow_dir_store) = (None, false);
     let (mut do_write_result, mut result_dir) = (false, None);
+    // The pre-existing value flags keep their old behaviour when a value is missing
+    // or the next token is another flag: no value is taken (the flag is simply
+    // unset, and --prefix falls back to the empty prefix), so invocations without
+    // --write-result/--result-dir parse exactly as they did before those flags
+    // existed. The same goes for a second positional <log dir>, which replaces
+    // the first. Only the new flags (--store, --result-dir) require a value.
     while let Some(a) = args.next() {
         match a.as_str() {
-            "--origin" => {
-                let Some(v) = args.next() else {
-                    return fail(err, USAGE);
-                };
-                origin = Some(v);
-            }
-            "--vkey" => {
-                let Some(v) = args.next() else {
-                    return fail(err, USAGE);
-                };
-                vkey = Some(v);
-            }
-            "--s3" => {
-                let Some(v) = args.next() else {
-                    return fail(err, USAGE);
-                };
-                endpoint = Some(v);
-            }
-            "--bucket" => {
-                let Some(v) = args.next() else {
-                    return fail(err, USAGE);
-                };
-                bucket = Some(v);
-            }
-            "--prefix" => {
-                let Some(v) = args.next() else {
-                    return fail(err, USAGE);
-                };
-                prefix = v;
-            }
-            "--region" => {
-                let Some(v) = args.next() else {
-                    return fail(err, USAGE);
-                };
-                region = Some(v);
-            }
-            "--store" => {
-                let Some(v) = args.next() else {
-                    return fail(err, USAGE);
-                };
-                match strip_dir_store(&v) {
+            "--origin" => origin = take_value(&mut args),
+            "--vkey" => vkey = take_value(&mut args),
+            "--s3" => endpoint = take_value(&mut args),
+            "--bucket" => bucket = take_value(&mut args),
+            "--prefix" => prefix = take_value(&mut args).unwrap_or_default(),
+            "--region" => region = take_value(&mut args),
+            "--store" => match take_value(&mut args) {
+                Some(v) => match strip_dir_store(&v) {
                     Ok(p) => dir_store = Some(p),
                     Err(e) => return fail(err, &e),
-                }
-            }
+                },
+                None => return fail(err, USAGE),
+            },
             "--allow-dir-store" => allow_dir_store = true,
             "--write-result" => do_write_result = true,
             "--result-dir" => {
@@ -148,12 +122,7 @@ pub fn run(
             }
             "--skip-records" => check_records = false,
             _ if a.starts_with("--") => return fail(err, USAGE),
-            _ => {
-                if dir.is_some() {
-                    return fail(err, USAGE);
-                }
-                dir = Some(a);
-            }
+            _ => dir = Some(a),
         }
     }
     let Some(vkey) = vkey else {
@@ -282,6 +251,19 @@ pub fn run(
         let _ = writeln!(out, "result_written\t{key}");
     }
     report.exit_code() as u8
+}
+
+/// The next argument as a flag value, if it is one: a following `--…` token (or the end of
+/// the arguments) is not a value, so the flag is left unset. This is the parsing the flags
+/// had before `--write-result`/`--result-dir` existed, preserved so those invocations keep
+/// their stdout, stderr and exit codes byte-identical.
+fn take_value(
+    args: &mut std::iter::Peekable<std::iter::Cloned<std::slice::Iter<'_, String>>>,
+) -> Option<String> {
+    match args.peek() {
+        Some(v) if !v.starts_with("--") => args.next(),
+        _ => None,
+    }
 }
 
 fn fail(err: &mut dyn Write, text: &str) -> u8 {

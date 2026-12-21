@@ -958,6 +958,50 @@ fn the_binary_exits_0_1_or_2() {
     );
 }
 
+// With neither --write-result nor --result-dir given, argument handling stays as it was before
+// those flags existed: a value-less flag contributes no value (for --prefix that meant the empty
+// prefix) and a second positional <log dir> replaces the first. These spellings therefore run
+// exactly like the plain form (exit 0, one consistent line) rather than failing as usage errors.
+#[test]
+fn legacy_argument_spellings_without_new_flags_behave_as_before() {
+    let vkey = format!("@{STORE}/golden.vkey");
+    let good = golden("bin-legacy");
+    let plain = (0, "consistent\tsize 600\n".to_string(), String::new());
+    let spellings: Vec<Vec<String>> = vec![
+        // --prefix with no value at the end of the arguments fell back to the empty prefix;
+        // the log dir before it is the source. (Here the path follows --skip-records, so the
+        // prefix flag at the end takes nothing.)
+        vec![
+            "--skip-records".into(),
+            "--vkey".into(),
+            vkey.clone(),
+            good.to_str().unwrap().into(),
+            "--prefix".into(),
+        ],
+        // --origin with no value at the end of the arguments kept the vkey-derived origin;
+        // the log dir before it is the source.
+        vec![
+            "--skip-records".into(),
+            "--vkey".into(),
+            vkey.clone(),
+            good.to_str().unwrap().into(),
+            "--origin".into(),
+        ],
+        // A second positional <log dir> replaces the first (here, a bad path then the good log).
+        vec![
+            "--skip-records".into(),
+            "--vkey".into(),
+            vkey.clone(),
+            "does-not-exist.invalid".into(),
+            good.to_str().unwrap().into(),
+        ],
+    ];
+    for args in &spellings {
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        assert_eq!(binary(&refs), plain, "{args:?}");
+    }
+}
+
 #[test]
 fn an_unreadable_log_is_an_error_not_a_finding() {
     let dir = golden("unreadable");
