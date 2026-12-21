@@ -30,3 +30,4 @@ thiserror = "2"
 
 [dev-dependencies]
 verify = { path = "../verify" }
+jsonschema = { version = "0.67", default-features = false }

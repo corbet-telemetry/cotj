@@ -27,6 +27,20 @@ our own small writer on the public tile-log format
 
 Not stated in the letter table. A fixture is recorded input with the expected output, kept in this repository.
 
+## Schemas
+
+The shapes another program reads or writes, as JSON Schema (draft 2020-12). The tests hold each one to the code that writes or reads it.
+
+| File | Shape | Held to the code by |
+|---|---|---|
+| `schemas/corbet.cot.journal.record_1.0.json` | one journal record | `journal/tests/schema.rs`: every golden fits, every kind has one, and on changed goldens schema and parser agree |
+| `schemas/corbet.cot.journal.append-request_1.0.json` | one request line on the socket | `intake/tests/schema.rs` |
+| `schemas/corbet.cot.journal.append-response_1.0.json` | one answer line | `intake/tests/schema.rs`: every status the writer answers with |
+| `schemas/corbet.cot.journal.verify-wake_1.0.json` | the line a verify wake program reads | `cotj/src/wake.rs` |
+| `schemas/journal-verify-result.json` | `verify/<size>.json` | `verify/tests/schema.rs` |
+
+A record that fits is not yet a record the writer takes: canonical form, the 65535 byte limit, gapless sequence numbers, non-empty one-line texts and the rules across two fields (who may declare a gap, the incident of a decision, the order of a range) are checked by the program only.
+
 ## State
 
 | Slice | State |

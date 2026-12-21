@@ -219,6 +219,16 @@ mod tests {
     }
 
     #[test]
+    fn the_request_line_fits_the_committed_schema() {
+        let schema: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../schemas/corbet.cot.journal.verify-wake_1.0.json"
+        ))
+        .unwrap();
+        let line = serde_json::from_str(&wake_request(17, &root())).unwrap();
+        assert!(jsonschema::is_valid(&schema, &line), "{line}");
+    }
+
+    #[test]
     fn no_program_configured_is_skipped() {
         assert_eq!(send_wake(None, 17, &root()), WakeOutcome::Skipped);
         assert_eq!(send_wake(None, 0, &Hash([0; 32])), WakeOutcome::Skipped);

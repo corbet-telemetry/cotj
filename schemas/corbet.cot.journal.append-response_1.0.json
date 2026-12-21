@@ -1,0 +1,118 @@
+{
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "$id": "urn:corbet:schema:corbet.cot.journal.append-response-1.0",
+ "x-status": "written from cotj/crates/intake/src/wire.rs",
+ "oneOf": [
+  {
+   "type": "object",
+   "properties": {
+    "request": {
+     "type": "string",
+     "minLength": 1
+    },
+    "tree_size": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 9007199254740991
+    },
+    "results": {
+     "type": "array",
+     "items": {
+      "oneOf": [
+       {
+        "type": "object",
+        "properties": {
+         "status": {
+          "enum": [
+           "appended",
+           "duplicate"
+          ]
+         },
+         "index": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+         }
+        },
+        "required": [
+         "index",
+         "status"
+        ],
+        "additionalProperties": false
+       },
+       {
+        "type": "object",
+        "properties": {
+         "status": {
+          "const": "conflict"
+         },
+         "original_index": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+         },
+         "conflict_index": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+         }
+        },
+        "required": [
+         "conflict_index",
+         "original_index",
+         "status"
+        ],
+        "additionalProperties": false
+       },
+       {
+        "type": "object",
+        "properties": {
+         "status": {
+          "const": "refused"
+         },
+         "reason": {
+          "type": "string",
+          "minLength": 1
+         },
+         "detail": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "detail",
+         "reason",
+         "status"
+        ],
+        "additionalProperties": false
+       }
+      ]
+     }
+    }
+   },
+   "required": [
+    "request",
+    "results",
+    "tree_size"
+   ],
+   "additionalProperties": false
+  },
+  {
+   "type": "object",
+   "properties": {
+    "request": {
+     "type": "string",
+     "minLength": 1
+    },
+    "error": {
+     "type": "string",
+     "minLength": 1
+    }
+   },
+   "required": [
+    "error",
+    "request"
+   ],
+   "additionalProperties": false
+  }
+ ]
+}

@@ -22,3 +22,4 @@ thiserror = "2"
 ct-merkle = "0.3"
 sha2 = "0.11"
 base64 = "0.23"
+jsonschema = { version = "0.67", default-features = false }

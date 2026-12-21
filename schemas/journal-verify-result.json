@@ -1,0 +1,57 @@
+{
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "$id": "urn:corbet:schema:journal-verify-result",
+ "x-status": "written from cotj and its two readers",
+ "type": "object",
+ "properties": {
+  "checkpoint": {
+   "type": "object",
+   "properties": {
+    "root": {
+     "type": "string",
+     "pattern": "^[0-9a-f]{64}$"
+    },
+    "signature": {
+     "type": "string",
+     "minLength": 1
+    },
+    "size": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 9007199254740991
+    }
+   },
+   "required": [
+    "root",
+    "signature",
+    "size"
+   ],
+   "additionalProperties": false
+  },
+  "consistent": {
+   "type": "boolean"
+  },
+  "findings": {
+   "type": "array",
+   "items": {
+    "type": "string"
+   }
+  },
+  "verified_at_ns": {
+   "type": "integer",
+   "minimum": 0
+  },
+  "verifier": {
+   "type": "string",
+   "minLength": 1
+  }
+ },
+ "required": [
+  "checkpoint",
+  "consistent",
+  "findings",
+  "verified_at_ns",
+  "verifier"
+ ],
+ "additionalProperties": false
+}

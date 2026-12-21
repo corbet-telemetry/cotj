@@ -1,0 +1,1173 @@
+{
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "$id": "urn:corbet:schema:corbet.cot.journal.append-request-1.0",
+ "x-status": "written from cotj/crates/intake/src/wire.rs",
+ "type": "object",
+ "properties": {
+  "request": {
+   "const": "corbet.cot.journal.append/1.0"
+  },
+  "records": {
+   "type": "array",
+   "items": {
+    "oneOf": [
+     {
+      "type": "object",
+      "properties": {
+       "schema": {
+        "const": "corbet.cot.journal.record/1.0"
+       },
+       "producer": {
+        "enum": [
+         "r",
+         "v"
+        ]
+       },
+       "producer_seq": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 9007199254740991
+       },
+       "service": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256,
+        "pattern": "^\\S+$",
+        "description": "1 to 256 bytes, no whitespace, no control character"
+       },
+       "at_ns": {
+        "type": "string",
+        "pattern": "^(0|[1-9][0-9]{0,19})$",
+        "description": "Unix nanoseconds as a decimal string, at most 2^64 - 1"
+       },
+       "recorded_at_ns": {
+        "type": "string",
+        "pattern": "^(0|[1-9][0-9]{0,19})$",
+        "description": "Unix nanoseconds as a decimal string, at most 2^64 - 1"
+       },
+       "refs": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "properties": {
+          "store": {
+           "type": "string",
+           "minLength": 1,
+           "maxLength": 256,
+           "pattern": "^\\S+$",
+           "description": "1 to 256 bytes, no whitespace, no control character"
+          },
+          "from_ns": {
+           "type": "string",
+           "pattern": "^(0|[1-9][0-9]{0,19})$",
+           "description": "Unix nanoseconds as a decimal string, at most 2^64 - 1"
+          },
+          "to_ns": {
+           "type": "string",
+           "pattern": "^(0|[1-9][0-9]{0,19})$",
+           "description": "Unix nanoseconds as a decimal string, at most 2^64 - 1"
+          },
+          "hash": {
+           "type": "string",
+           "pattern": "^[0-9a-f]{64}$"
+          }
+         },
+         "required": [
+          "store",
+          "hash"
+         ],
+         "additionalProperties": false
+        }
+       },
+       "from": {
+        "anyOf": [
+         {
+          "enum": [
+           "healthy",
+           "degraded",
+           "failed",
+           "unknown"
+          ]
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "to": {
+        "enum": [
+         "healthy",
+         "degraded",
+         "failed",
+         "unknown"
+        ]
+       },
+       "reason": {
+        "type": "string"
+       },
+       "generation": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{64}$"
+       },
+       "kind": {
+        "const": "verdict"
+       }
+      },
+      "required": [
+       "at_ns",
+       "from",
+       "generation",
+       "kind",
+       "producer",
+       "producer_seq",
+       "reason",
+       "recorded_at_ns",
+       "refs",
+       "schema",
+       "service",
+       "to"
+      ],
+      "additionalProperties": false
+     },
+     {
+      "type": "object",
+      "properties": {
+       "schema": {
+        "const": "corbet.cot.journal.record/1.0"
+       },
+       "producer": {
+        "enum": [
+         "p"
+        ]
+       },
+       "producer_seq": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 9007199254740991
+       },
+       "service": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256,
+        "pattern": "^\\S+$",
+        "description": "1 to 256 bytes, no whitespace, no control character"
+       },
+       "at_ns": {
+        "type": "string",
+        "pattern": "^(0|[1-9][0-9]{0,19})$",
+        "description": "Unix nanoseconds as a decimal string, at most 2^64 - 1"
+       },
+       "recorded_at_ns": {
+        "type": "string",
+        "pattern": "^(0|[1-9][0-9]{0,19})$",
+        "description": "Unix nanoseconds as a decimal string, at most 2^64 - 1"
+       },
+       "refs": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "properties": {
+          "store": {
+           "type": "string",
+           "minLength": 1,
+           "maxLength": 256,
+           "pattern": "^\\S+$",
+           "description": "1 to 256 bytes, no whitespace, no control character"
+          },
+          "from_ns": {
+           "type": "string",
+           "pattern": "^(0|[1-9][0-9]{0,19})$",
+           "description": "Unix nanoseconds as a decimal string, at most 2^64 - 1"
+          },
+          "to_ns": {
+           "type": "string",
+           "pattern": "^(0|[1-9][0-9]{0,19})$",
+           "description": "Unix nanoseconds as a decimal string, at most 2^64 - 1"
+          },
+          "hash": {
+           "type": "string",
+           "pattern": "^[0-9a-f]{64}$"
+          }
+         },
+         "required": [
+          "store",
+          "hash"
+         ],
+         "additionalProperties": false
+        }
+       },
+       "generation": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{64}$"
+       },
+       "applied_to": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256,
+        "pattern": "^\\S+$",
+        "description": "1 to 256 bytes, no whitespace, no control character"
+       },
+       "applied_at_ns": {
+        "type": "string",
+        "pattern": "^(0|[1-9][0-9]{0,19})$",
+        "description": "Unix nanoseconds as a decimal string, at most 2^64 - 1"
+       },
+       "drift": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "properties": {
+          "target": {
+           "type": "string",
+           "minLength": 1,
+           "maxLength": 256,
+           "pattern": "^\\S+$",
+           "description": "1 to 256 bytes, no whitespace, no control character"
+          },
+          "applied_generation": {
+           "type": "string",
+           "pattern": "^[0-9a-f]{64}$"
+          }
+         },
+         "required": [
+          "applied_generation",
+          "target"
+         ],
+         "additionalProperties": false
+        }
+       },
+       "kind": {
+        "const": "rules_in_force"
+       }
+      },
+      "required": [
+       "applied_at_ns",
+       "applied_to",
+       "at_ns",
+       "drift",
+       "generation",
+       "kind",
+       "producer",
+       "producer_seq",
+       "recorded_at_ns",
+       "refs",
+       "schema",
+       "service"
+      ],
+      "additionalProperties": false
+     },
+     {
+      "type": "object",
+      "properties": {
+       "schema": {
+        "const": "corbet.cot.journal.record/1.0"
+       },
+       "producer": {
+        "enum": [
+         "n"
+        ]
+       },
+       "producer_seq": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 9007199254740991
+       },
+       "service": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256,
+        "pattern": "^\\S+$",
+        "description": "1 to 256 bytes, no whitespace, no control character"
+       },
+       "at_ns": {
+        "type": "string",
+        "pattern": "^(0|[1-9][0-9]{0,19})$",
+        "description": "Unix nanoseconds as a decimal string, at most 2^64 - 1"
+       },
+       "recorded_at_ns": {
+        "type": "string",
+        "pattern": "^(0|[1-9][0-9]{0,19})$",
+        "description": "Unix nanoseconds as a decimal string, at most 2^64 - 1"
+       },
+       "refs": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "properties": {
+          "store": {
+           "type": "string",
+           "minLength": 1,
+           "maxLength": 256,
+           "pattern": "^\\S+$",
+           "description": "1 to 256 bytes, no whitespace, no control character"
+          },
+          "from_ns": {
+           "type": "string",
+           "pattern": "^(0|[1-9][0-9]{0,19})$",
+           "description": "Unix nanoseconds as a decimal string, at most 2^64 - 1"
+          },
+          "to_ns": {
+           "type": "string",
+           "pattern": "^(0|[1-9][0-9]{0,19})$",
+           "description": "Unix nanoseconds as a decimal string, at most 2^64 - 1"
+          },
+          "hash": {
+           "type": "string",
+           "pattern": "^[0-9a-f]{64}$"
+          }
+         },
+         "required": [
+          "store",
+          "hash"
+         ],
+         "additionalProperties": false
+        }
+       },
+       "alert_id": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256,
+        "pattern": "^\\S+$",
+        "description": "1 to 256 bytes, no whitespace, no control character"
+       },
+       "event": {
+        "oneOf": [
+         {
+          "type": "object",
+          "properties": {
+           "type": {
+            "const": "raised"
+           }
+          },
+          "required": [
+           "type"
+          ],
+          "additionalProperties": false
+         },
+         {
+          "type": "object",
+          "properties": {
+           "type": {
+            "const": "cleared"
+           }
+          },
+          "required": [
+           "type"
+          ],
+          "additionalProperties": false
+         },
+         {
+          "type": "object",
+          "properties": {
+           "type": {
+            "const": "acknowledged"
+           },
+           "by": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "pattern": "^\\S+$",
+            "description": "1 to 256 bytes, no whitespace, no control character"
+           }
+          },
+          "required": [
+           "by",
+           "type"
+          ],
+          "additionalProperties": false
+         },
+         {
+          "type": "object",
+          "properties": {
+           "type": {
+            "const": "escalated"
+           },
+           "to": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "pattern": "^\\S+$",
+            "description": "1 to 256 bytes, no whitespace, no control character"
+           },
+           "after_s": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+           }
+          },
+          "required": [
+           "after_s",
+           "to",
+           "type"
+          ],
+          "additionalProperties": false
+         }
+        ]
+       },
+       "kind": {
+        "const": "alert"
+       }
+      },
+      "required": [
+       "alert_id",
+       "at_ns",
+       "event",
+       "kind",
+       "producer",
+       "producer_seq",
+       "recorded_at_ns",
+       "refs",
+       "schema",
+       "service"
+      ],
+      "additionalProperties": false
+     },
+     {
+      "type": "object",
+      "properties": {
+       "schema": {
+        "const": "corbet.cot.journal.record/1.0"
+       },
+       "producer": {
+        "enum": [
+         "q",
+         "l"
+        ]
+       },
+       "producer_seq": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 9007199254740991
+       },
+       "service": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256,
+        "pattern": "^\\S+$",
+        "description": "1 to 256 bytes, no whitespace, no control character"
+       },
+       "at_ns": {
+        "type": "string",
+        "pattern": "^(0|[1-9][0-9]{0,19})$",
+        "description": "Unix nanoseconds as a decimal string, at most 2^64 - 1"
+       },
+       "recorded_at_ns": {
+        "type": "string",
+        "pattern": "^(0|[1-9][0-9]{0,19})$",
+        "description": "Unix nanoseconds as a decimal string, at most 2^64 - 1"
+       },
+       "refs": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "properties": {
+          "store": {
+           "type": "string",
+           "minLength": 1,
+           "maxLength": 256,
+           "pattern": "^\\S+$",
+           "description": "1 to 256 bytes, no whitespace, no control character"
+          },
+          "from_ns": {
+           "type": "string",
+           "pattern": "^(0|[1-9][0-9]{0,19})$",
+           "description": "Unix nanoseconds as a decimal string, at most 2^64 - 1"
+          },
+          "to_ns": {
+           "type": "string",
+           "pattern": "^(0|[1-9][0-9]{0,19})$",
+           "description": "Unix nanoseconds as a decimal string, at most 2^64 - 1"
+          },
+          "hash": {
+           "type": "string",
+           "pattern": "^[0-9a-f]{64}$"
+          }
+         },
+         "required": [
+          "store",
+          "hash"
+         ],
+         "additionalProperties": false
+        }
+       },
+       "action": {
+        "enum": [
+         "change",
+         "grant",
+         "refusal",
+         "export"
+        ]
+       },
+       "actor": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256,
+        "pattern": "^\\S+$",
+        "description": "1 to 256 bytes, no whitespace, no control character"
+       },
+       "level": {
+        "enum": [
+         0,
+         1,
+         2
+        ]
+       },
+       "duration_s": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 9007199254740991
+       },
+       "sensitivity": {
+        "enum": [
+         "public",
+         "internal",
+         "personal",
+         "secret"
+        ]
+       },
+       "grant_id": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256,
+        "pattern": "^\\S+$",
+        "description": "1 to 256 bytes, no whitespace, no control character"
+       },
+       "kind": {
+        "const": "level"
+       }
+      },
+      "required": [
+       "action",
+       "actor",
+       "at_ns",
+       "kind",
+       "level",
+       "producer",
+       "producer_seq",
+       "recorded_at_ns",
+       "refs",
+       "schema",
+       "service"
+      ],
+      "additionalProperties": false
+     },
+     {
+      "type": "object",
+      "properties": {
+       "schema": {
+        "const": "corbet.cot.journal.record/1.0"
+       },
+       "producer": {
+        "enum": [
+         "decide"
+        ]
+       },
+       "producer_seq": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 9007199254740991
+       },
+       "service": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256,
+        "pattern": "^\\S+$",
+        "description": "1 to 256 bytes, no whitespace, no control character"
+       },
+       "at_ns": {
+        "type": "string",
+        "pattern": "^(0|[1-9][0-9]{0,19})$",
+        "description": "Unix nanoseconds as a decimal string, at most 2^64 - 1"
+       },
+       "recorded_at_ns": {
+        "type": "string",
+        "pattern": "^(0|[1-9][0-9]{0,19})$",
+        "description": "Unix nanoseconds as a decimal string, at most 2^64 - 1"
+       },
+       "refs": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "properties": {
+          "store": {
+           "type": "string",
+           "minLength": 1,
+           "maxLength": 256,
+           "pattern": "^\\S+$",
+           "description": "1 to 256 bytes, no whitespace, no control character"
+          },
+          "from_ns": {
+           "type": "string",
+           "pattern": "^(0|[1-9][0-9]{0,19})$",
+           "description": "Unix nanoseconds as a decimal string, at most 2^64 - 1"
+          },
+          "to_ns": {
+           "type": "string",
+           "pattern": "^(0|[1-9][0-9]{0,19})$",
+           "description": "Unix nanoseconds as a decimal string, at most 2^64 - 1"
+          },
+          "hash": {
+           "type": "string",
+           "pattern": "^[0-9a-f]{64}$"
+          }
+         },
+         "required": [
+          "store",
+          "hash"
+         ],
+         "additionalProperties": false
+        }
+       },
+       "actor": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256,
+        "pattern": "^\\S+$",
+        "description": "1 to 256 bytes, no whitespace, no control character"
+       },
+       "decided": {
+        "type": "string"
+       },
+       "incident_id": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256,
+        "pattern": "^\\S+$",
+        "description": "1 to 256 bytes, no whitespace, no control character"
+       },
+       "effect": {
+        "enum": [
+         "opens",
+         "closes"
+        ]
+       },
+       "kind": {
+        "const": "decision"
+       }
+      },
+      "required": [
+       "actor",
+       "at_ns",
+       "decided",
+       "effect",
+       "incident_id",
+       "kind",
+       "producer",
+       "producer_seq",
+       "recorded_at_ns",
+       "refs",
+       "schema",
+       "service"
+      ],
+      "additionalProperties": false
+     },
+     {
+      "type": "object",
+      "properties": {
+       "schema": {
+        "const": "corbet.cot.journal.record/1.0"
+       },
+       "producer": {
+        "enum": [
+         "writer"
+        ]
+       },
+       "producer_seq": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 9007199254740991
+       },
+       "service": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256,
+        "pattern": "^\\S+$",
+        "description": "1 to 256 bytes, no whitespace, no control character"
+       },
+       "at_ns": {
+        "type": "string",
+        "pattern": "^(0|[1-9][0-9]{0,19})$",
+        "description": "Unix nanoseconds as a decimal string, at most 2^64 - 1"
+       },
+       "recorded_at_ns": {
+        "type": "string",
+        "pattern": "^(0|[1-9][0-9]{0,19})$",
+        "description": "Unix nanoseconds as a decimal string, at most 2^64 - 1"
+       },
+       "refs": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "properties": {
+          "store": {
+           "type": "string",
+           "minLength": 1,
+           "maxLength": 256,
+           "pattern": "^\\S+$",
+           "description": "1 to 256 bytes, no whitespace, no control character"
+          },
+          "from_ns": {
+           "type": "string",
+           "pattern": "^(0|[1-9][0-9]{0,19})$",
+           "description": "Unix nanoseconds as a decimal string, at most 2^64 - 1"
+          },
+          "to_ns": {
+           "type": "string",
+           "pattern": "^(0|[1-9][0-9]{0,19})$",
+           "description": "Unix nanoseconds as a decimal string, at most 2^64 - 1"
+          },
+          "hash": {
+           "type": "string",
+           "pattern": "^[0-9a-f]{64}$"
+          }
+         },
+         "required": [
+          "store",
+          "hash"
+         ],
+         "additionalProperties": false
+        }
+       },
+       "source": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256,
+        "pattern": "^\\S+$",
+        "description": "1 to 256 bytes, no whitespace, no control character"
+       },
+       "observation_hash": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{64}$"
+       },
+       "kind": {
+        "const": "observed_elsewhere"
+       }
+      },
+      "required": [
+       "at_ns",
+       "kind",
+       "observation_hash",
+       "producer",
+       "producer_seq",
+       "recorded_at_ns",
+       "refs",
+       "schema",
+       "service",
+       "source"
+      ],
+      "additionalProperties": false
+     },
+     {
+      "type": "object",
+      "properties": {
+       "schema": {
+        "const": "corbet.cot.journal.record/1.0"
+       },
+       "producer": {
+        "enum": [
+         "writer",
+         "r"
+        ]
+       },
+       "producer_seq": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 9007199254740991
+       },
+       "service": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256,
+        "pattern": "^\\S+$",
+        "description": "1 to 256 bytes, no whitespace, no control character"
+       },
+       "at_ns": {
+        "type": "string",
+        "pattern": "^(0|[1-9][0-9]{0,19})$",
+        "description": "Unix nanoseconds as a decimal string, at most 2^64 - 1"
+       },
+       "recorded_at_ns": {
+        "type": "string",
+        "pattern": "^(0|[1-9][0-9]{0,19})$",
+        "description": "Unix nanoseconds as a decimal string, at most 2^64 - 1"
+       },
+       "refs": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "properties": {
+          "store": {
+           "type": "string",
+           "minLength": 1,
+           "maxLength": 256,
+           "pattern": "^\\S+$",
+           "description": "1 to 256 bytes, no whitespace, no control character"
+          },
+          "from_ns": {
+           "type": "string",
+           "pattern": "^(0|[1-9][0-9]{0,19})$",
+           "description": "Unix nanoseconds as a decimal string, at most 2^64 - 1"
+          },
+          "to_ns": {
+           "type": "string",
+           "pattern": "^(0|[1-9][0-9]{0,19})$",
+           "description": "Unix nanoseconds as a decimal string, at most 2^64 - 1"
+          },
+          "hash": {
+           "type": "string",
+           "pattern": "^[0-9a-f]{64}$"
+          }
+         },
+         "required": [
+          "store",
+          "hash"
+         ],
+         "additionalProperties": false
+        }
+       },
+       "lost": {
+        "type": "object",
+        "properties": {
+         "store": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^\\S+$",
+          "description": "1 to 256 bytes, no whitespace, no control character"
+         },
+         "from_ns": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]{0,19})$",
+          "description": "Unix nanoseconds as a decimal string, at most 2^64 - 1"
+         },
+         "to_ns": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]{0,19})$",
+          "description": "Unix nanoseconds as a decimal string, at most 2^64 - 1"
+         },
+         "hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+         }
+        },
+        "required": [
+         "store",
+         "hash"
+        ],
+        "additionalProperties": false
+       },
+       "gap": {
+        "type": "object",
+        "properties": {
+         "producer": {
+          "enum": [
+           "r",
+           "q",
+           "l",
+           "n",
+           "p",
+           "decide",
+           "writer",
+           "v"
+          ]
+         },
+         "service": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^\\S+$",
+          "description": "1 to 256 bytes, no whitespace, no control character"
+         },
+         "from_seq": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+         },
+         "to_seq": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+         }
+        },
+        "required": [
+         "from_seq",
+         "producer",
+         "service",
+         "to_seq"
+        ],
+        "additionalProperties": false
+       },
+       "why": {
+        "type": "string"
+       },
+       "found_at_ns": {
+        "type": "string",
+        "pattern": "^(0|[1-9][0-9]{0,19})$",
+        "description": "Unix nanoseconds as a decimal string, at most 2^64 - 1"
+       },
+       "kind": {
+        "const": "evidence_lost"
+       }
+      },
+      "required": [
+       "at_ns",
+       "found_at_ns",
+       "kind",
+       "lost",
+       "producer",
+       "producer_seq",
+       "recorded_at_ns",
+       "refs",
+       "schema",
+       "service",
+       "why"
+      ],
+      "additionalProperties": false
+     },
+     {
+      "type": "object",
+      "properties": {
+       "schema": {
+        "const": "corbet.cot.journal.record/1.0"
+       },
+       "producer": {
+        "enum": [
+         "r",
+         "v"
+        ]
+       },
+       "producer_seq": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 9007199254740991
+       },
+       "service": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256,
+        "pattern": "^\\S+$",
+        "description": "1 to 256 bytes, no whitespace, no control character"
+       },
+       "at_ns": {
+        "type": "string",
+        "pattern": "^(0|[1-9][0-9]{0,19})$",
+        "description": "Unix nanoseconds as a decimal string, at most 2^64 - 1"
+       },
+       "recorded_at_ns": {
+        "type": "string",
+        "pattern": "^(0|[1-9][0-9]{0,19})$",
+        "description": "Unix nanoseconds as a decimal string, at most 2^64 - 1"
+       },
+       "refs": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "properties": {
+          "store": {
+           "type": "string",
+           "minLength": 1,
+           "maxLength": 256,
+           "pattern": "^\\S+$",
+           "description": "1 to 256 bytes, no whitespace, no control character"
+          },
+          "from_ns": {
+           "type": "string",
+           "pattern": "^(0|[1-9][0-9]{0,19})$",
+           "description": "Unix nanoseconds as a decimal string, at most 2^64 - 1"
+          },
+          "to_ns": {
+           "type": "string",
+           "pattern": "^(0|[1-9][0-9]{0,19})$",
+           "description": "Unix nanoseconds as a decimal string, at most 2^64 - 1"
+          },
+          "hash": {
+           "type": "string",
+           "pattern": "^[0-9a-f]{64}$"
+          }
+         },
+         "required": [
+          "store",
+          "hash"
+         ],
+         "additionalProperties": false
+        }
+       },
+       "first_index": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 9007199254740991
+       },
+       "last_index": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 9007199254740991
+       },
+       "summary": {
+        "type": "string"
+       },
+       "bundle_hash": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{64}$"
+       },
+       "kind": {
+        "const": "episode_sealed"
+       }
+      },
+      "required": [
+       "at_ns",
+       "bundle_hash",
+       "first_index",
+       "kind",
+       "last_index",
+       "producer",
+       "producer_seq",
+       "recorded_at_ns",
+       "refs",
+       "schema",
+       "service",
+       "summary"
+      ],
+      "additionalProperties": false
+     },
+     {
+      "type": "object",
+      "properties": {
+       "schema": {
+        "const": "corbet.cot.journal.record/1.0"
+       },
+       "producer": {
+        "enum": [
+         "writer"
+        ]
+       },
+       "producer_seq": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 9007199254740991
+       },
+       "service": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256,
+        "pattern": "^\\S+$",
+        "description": "1 to 256 bytes, no whitespace, no control character"
+       },
+       "at_ns": {
+        "type": "string",
+        "pattern": "^(0|[1-9][0-9]{0,19})$",
+        "description": "Unix nanoseconds as a decimal string, at most 2^64 - 1"
+       },
+       "recorded_at_ns": {
+        "type": "string",
+        "pattern": "^(0|[1-9][0-9]{0,19})$",
+        "description": "Unix nanoseconds as a decimal string, at most 2^64 - 1"
+       },
+       "refs": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "properties": {
+          "store": {
+           "type": "string",
+           "minLength": 1,
+           "maxLength": 256,
+           "pattern": "^\\S+$",
+           "description": "1 to 256 bytes, no whitespace, no control character"
+          },
+          "from_ns": {
+           "type": "string",
+           "pattern": "^(0|[1-9][0-9]{0,19})$",
+           "description": "Unix nanoseconds as a decimal string, at most 2^64 - 1"
+          },
+          "to_ns": {
+           "type": "string",
+           "pattern": "^(0|[1-9][0-9]{0,19})$",
+           "description": "Unix nanoseconds as a decimal string, at most 2^64 - 1"
+          },
+          "hash": {
+           "type": "string",
+           "pattern": "^[0-9a-f]{64}$"
+          }
+         },
+         "required": [
+          "store",
+          "hash"
+         ],
+         "additionalProperties": false
+        }
+       },
+       "subject": {
+        "type": "object",
+        "properties": {
+         "producer": {
+          "enum": [
+           "r",
+           "q",
+           "l",
+           "n",
+           "p",
+           "decide",
+           "writer",
+           "v"
+          ]
+         },
+         "service": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^\\S+$",
+          "description": "1 to 256 bytes, no whitespace, no control character"
+         },
+         "producer_seq": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+         }
+        },
+        "required": [
+         "producer",
+         "producer_seq",
+         "service"
+        ],
+        "additionalProperties": false
+       },
+       "original_hash": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{64}$"
+       },
+       "conflicting_hash": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{64}$"
+       },
+       "kind": {
+        "const": "conflict"
+       }
+      },
+      "required": [
+       "at_ns",
+       "conflicting_hash",
+       "kind",
+       "original_hash",
+       "producer",
+       "producer_seq",
+       "recorded_at_ns",
+       "refs",
+       "schema",
+       "service",
+       "subject"
+      ],
+      "additionalProperties": false
+     }
+    ],
+    "description": "One journal record, as RFC 8785 bytes. The schema cannot say: canonical form, at most 65535 bytes, gapless producer_seq per (producer, service), agreement with the index of the incident."
+   },
+   "minItems": 1,
+   "maxItems": 256
+  }
+ },
+ "required": [
+  "records",
+  "request"
+ ],
+ "additionalProperties": false
+}
