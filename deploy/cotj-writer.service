@@ -22,6 +22,11 @@ Group=cotj-writer
 # read-only under ProtectSystem=strict; PrivateTmp gives the signer subprocess a
 # private /tmp that dies with the unit.
 ExecStart=/usr/bin/cotj serve --dir /srv/cotj/log --socket /run/cotj/journal.sock --origin cotj-journal.invalid/PROPOSED-PERIOD --env PROPOSED-ENV --signer command:/usr/bin/PROPOSED-SIGNER-PROGRAM --vkey @/etc/cotj/vkey --interval 60 --s3 https://PROPOSED-ENDPOINT --bucket PROPOSED-BUCKET
+# Peer authentication (proposal): when the real group ids are known, add one
+# --peer-group <gid>=<producer[,producer...]> per producer group so a peer may
+# send only as its own producers, e.g.:
+#   --peer-group 1001=r --peer-group 1002=q,l --peer-group 1003=n
+# Without any --peer-group the socket file's mode is the only gate.
 ProtectSystem=strict
 ReadWritePaths=/srv/cotj/log /run/cotj
 NoNewPrivileges=true

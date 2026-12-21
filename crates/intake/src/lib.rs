@@ -27,11 +27,12 @@ use journal::record::{
     Ref, Schema, SeqKey, Text,
 };
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
 use store::{FsLog, StoreError};
 
 pub mod limits;
+pub mod peer;
 pub mod server;
 pub mod wire;
 
@@ -78,7 +79,9 @@ pub enum Outcome {
     },
     /// Not a record this writer takes.
     Refused {
-        /// A stable word: `E-JOURNAL-SIZE`, `bad_record` or `reserved_producer`.
+        /// A stable word: `E-JOURNAL-SIZE`, `bad_record`, `reserved_producer` or
+        /// `unauthorized_producer` (the peer's group is not configured for this
+        /// producer; see [`crate::peer::PeerPolicy`]).
         reason: &'static str,
         /// A human-readable detail.
         detail: String,
@@ -286,7 +289,22 @@ impl Intake {
     /// sent them. Returns only after the batch is durable (or an error: then nothing was
     /// acknowledged, and the producers keep their records and retry).
     pub fn append(&mut self, records: &[&[u8]], now: Moment) -> Result<Answer, IntakeError> {
-        self.guarded(now, |me| me.append_batch(records, now))
+        self.append_batch_for(records, None, now)
+    }
+
+    /// Append one batch on behalf of a peer allowed to send only as `allowed`'s
+    /// producers (`None` in [`Intake::append`] means any producer but `writer`, as
+    /// before). A record whose producer is not in the set is refused with
+    /// `unauthorized_producer` and stages nothing: sequence state is untouched, so
+    /// the producer's real owner can still send that number. The `writer` check
+    /// stays first, so a `writer` record is `reserved_producer` whoever sends it.
+    pub fn append_batch_for(
+        &mut self,
+        records: &[&[u8]],
+        allowed: Option<&BTreeSet<Producer>>,
+        now: Moment,
+    ) -> Result<Answer, IntakeError> {
+        self.guarded(now, |me| me.append_batch(records, allowed, now))
     }
 
     /// Run `f`; if it fails, whatever it changed in memory but did not make durable is forgotten
@@ -305,12 +323,17 @@ impl Intake {
         }
     }
 
-    fn append_batch(&mut self, records: &[&[u8]], now: Moment) -> Result<Answer, IntakeError> {
+    fn append_batch(
+        &mut self,
+        records: &[&[u8]],
+        allowed: Option<&BTreeSet<Producer>>,
+        now: Moment,
+    ) -> Result<Answer, IntakeError> {
         let mut staged: Vec<Vec<u8>> = Vec::new();
         let base = self.log.tree().size();
         let mut outcomes = Vec::with_capacity(records.len());
         for bytes in records {
-            let outcome = self.admit(bytes, base, &mut staged, now)?;
+            let outcome = self.admit(bytes, allowed, base, &mut staged, now)?;
             outcomes.push(outcome);
         }
         self.commit(staged)?;
@@ -380,6 +403,7 @@ impl Intake {
     fn admit(
         &mut self,
         bytes: &[u8],
+        allowed: Option<&BTreeSet<Producer>>,
         base: u64,
         staged: &mut Vec<Vec<u8>>,
         now: Moment,
@@ -402,6 +426,17 @@ impl Intake {
             return Ok(Outcome::Refused {
                 reason: "reserved_producer",
                 detail: "records of the writer are made by the writer".into(),
+            });
+        }
+        if let Some(allowed) = allowed
+            && !allowed.contains(&record.producer)
+        {
+            return Ok(Outcome::Refused {
+                reason: "unauthorized_producer",
+                detail: format!(
+                    "peer is not authorized to send as producer {:?}",
+                    record.producer
+                ),
             });
         }
         let key = (record.producer, record.service.as_str().to_string());

@@ -23,10 +23,13 @@
 
 use crate::limits::{GAP_TICK, INTERVAL_DEFAULT, VKEY_MAX_BYTES};
 use crate::signer::SignerSpec;
+use intake::peer::PeerPolicy;
 use intake::server::Server;
 use intake::{Config as IntakeConfig, Intake, Moment};
 use journal::note::{Checkpoint, Verifier};
 use journal::record::Ident;
+use journal::record::Producer;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,7 +38,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use store::FsLog;
 use upload::{DirStore, ObjectStore, S3Config, S3Store, UploadError, Uploaded, Uploader};
 
-pub const SERVE_USAGE: &str = "usage: cotj serve --dir <log dir> --socket <path> --origin <origin> --env <environment> [--signer <spec>] [--vkey <vkey|@file>] [--interval <seconds>] [--retry-window <seconds>] [--allow-fixture-signer] [--s3 <endpoint> --bucket <bucket> [--prefix <p>] [--region <r>] | --store dir:<directory> --allow-dir-store]";
+pub const SERVE_USAGE: &str = "usage: cotj serve --dir <log dir> --socket <path> --origin <origin> --env <environment> [--signer <spec>] [--vkey <vkey|@file>] [--interval <seconds>] [--retry-window <seconds>] [--peer-group <gid>=<producer[,producer...]> ...] [--allow-fixture-signer] [--s3 <endpoint> --bucket <bucket> [--prefix <p>] [--region <r>] | --store dir:<directory> --allow-dir-store]";
 pub const UPLOAD_USAGE: &str = "usage: cotj upload --dir <log dir> --origin <origin> --vkey <vkey|@file> (--s3 <endpoint> --bucket <bucket> [--prefix <p>] [--region <r>] | --store dir:<directory> --allow-dir-store)";
 
 /// Default producer retry window when `--retry-window` is not given, in seconds.
@@ -237,6 +240,65 @@ pub struct ServeArgs {
     pub region: Option<String>,
     /// `--store dir:<directory>` directory.
     pub dir_store: Option<PathBuf>,
+    /// Peer authentication policy from the `--peer-group` flags (empty map in
+    /// `AllowAll` form when none were given: socket file mode is then the
+    /// only gate).
+    pub peer_policy: PeerPolicy,
+}
+
+/// One `--peer-group <gid>=<producer[,producer...]>` value, parsed.
+///
+/// The group id is a base-10 `u32`; producers are the lowercase names of
+/// [`Producer`] (`r`, `q`, `l`, `n`, `p`, `decide`, `v`). `writer`, an empty
+/// list, an unknown name, a malformed gid or a missing `=` are all errors:
+/// a peer policy that cannot be read exactly must never silently weaken
+/// enforcement.
+fn parse_peer_group(spec: &str) -> Result<(u32, BTreeSet<Producer>), String> {
+    let (gid_text, producers_text) = spec
+        .split_once('=')
+        .ok_or_else(|| format!("--peer-group {spec:?}: expected <gid>=<producer[,producer...]>"))?;
+    let gid: u32 = gid_text
+        .parse()
+        .map_err(|_| format!("--peer-group {spec:?}: {gid_text:?} is not a group id"))?;
+    if producers_text.is_empty() {
+        return Err(format!("--peer-group {spec:?}: no producers named"));
+    }
+    let mut producers = BTreeSet::new();
+    for name in producers_text.split(',') {
+        let producer = match name {
+            "r" => Producer::R,
+            "q" => Producer::Q,
+            "l" => Producer::L,
+            "n" => Producer::N,
+            "p" => Producer::P,
+            "decide" => Producer::Decide,
+            "v" => Producer::V,
+            "writer" => Producer::Writer,
+            other => {
+                return Err(format!(
+                    "--peer-group {spec:?}: unknown producer {other:?} (expected r, q, l, n, p, decide or v)"
+                ));
+            }
+        };
+        producers.insert(producer);
+    }
+    Ok((gid, producers))
+}
+
+/// Build the [`PeerPolicy`] from the parsed `--peer-group` flags: `AllowAll`
+/// when there are none, else `ByGid` (refusing `writer` and empty sets, via
+/// [`PeerPolicy::from_gid_map`]). Repeating a gid unions its producers.
+fn peer_policy(groups: &[(u32, BTreeSet<Producer>)]) -> Result<PeerPolicy, String> {
+    if groups.is_empty() {
+        return Ok(PeerPolicy::AllowAll);
+    }
+    let mut map: BTreeMap<u32, BTreeSet<Producer>> = BTreeMap::new();
+    for (gid, producers) in groups {
+        map.entry(*gid)
+            .or_default()
+            .extend(producers.iter().copied());
+    }
+    PeerPolicy::from_gid_map(map)
 }
 
 fn parse_serve(args: &[String]) -> Result<ServeArgs, String> {
@@ -255,6 +317,7 @@ fn parse_serve(args: &[String]) -> Result<ServeArgs, String> {
     let mut region = None;
     let mut dir_store = None;
     let mut allow_dir_store = false;
+    let mut peer_groups: Vec<(u32, BTreeSet<Producer>)> = Vec::new();
     let mut it = args.iter().cloned();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -276,9 +339,14 @@ fn parse_serve(args: &[String]) -> Result<ServeArgs, String> {
                 dir_store = Some(strip_dir_store(&v)?);
             }
             "--allow-dir-store" => allow_dir_store = true,
+            "--peer-group" => {
+                let v = it.next().ok_or("--peer-group needs a value")?;
+                peer_groups.push(parse_peer_group(&v)?);
+            }
             _ => return Err(format!("unknown argument {a:?}")),
         }
     }
+    let peer_policy = peer_policy(&peer_groups)?;
     let dir = dir.ok_or("--dir is required")?;
     let socket = socket.ok_or("--socket is required")?;
     let origin = origin.ok_or("--origin is required")?;
@@ -307,6 +375,7 @@ fn parse_serve(args: &[String]) -> Result<ServeArgs, String> {
         prefix,
         region,
         dir_store,
+        peer_policy,
     })
 }
 
@@ -436,11 +505,12 @@ fn run_serve_inner(
         }
     };
     let shared = Arc::new(Mutex::new(intake));
-    let server = match Server::start_shared(
+    let server = match Server::start_shared_with_policy(
         &cfg.socket,
         shared.clone(),
         GAP_TICK,
         intake::limits::Limits::default(),
+        cfg.peer_policy.clone(),
     ) {
         Ok(s) => s,
         Err(e) => {
@@ -455,6 +525,18 @@ fn run_serve_inner(
         cfg.origin,
         cfg.dir.display()
     );
+    match &cfg.peer_policy {
+        PeerPolicy::ByGid(_) => {
+            let _ = writeln!(
+                out,
+                "peer_auth\tenforced groups {}",
+                cfg.peer_policy.groups()
+            );
+        }
+        PeerPolicy::AllowAll => {
+            let _ = writeln!(out, "peer_auth\tdisabled (socket mode only)");
+        }
+    }
     if cfg.allow_fixture || matches!(signer, Some(SignerSpec::Fixture(_))) {
         let _ = writeln!(
             out,

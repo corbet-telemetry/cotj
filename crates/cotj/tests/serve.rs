@@ -1360,3 +1360,189 @@ fn upload_mid_pass_failure_is_exit_3_and_next_pass_completes() {
     assert!(done.puts > 0);
     assert_consistent(&store_dir);
 }
+
+// ---- peer authentication (--peer-group) ----
+
+/// This test process's effective group id, read from its own socket pair: exactly
+/// what `cotj serve` sees for a connection from here.
+fn my_gid() -> u32 {
+    let (a, _b) = UnixStream::pair().unwrap();
+    intake::peer::peer_cred(&a).unwrap().gid
+}
+
+fn alert_n(service: &str, seq: u64) -> Vec<u8> {
+    Record {
+        schema: Schema,
+        producer: Producer::N,
+        producer_seq: JsInt::new(seq).unwrap(),
+        service: Ident::new(service).unwrap(),
+        at_ns: Nanos(1_766_102_400_000_000_000 + seq),
+        recorded_at_ns: Nanos(1_766_102_400_500_000_000 + seq),
+        refs: vec![],
+        body: Body::Alert(journal::record::Alert {
+            alert_id: Ident::new("a1").unwrap(),
+            event: journal::record::AlertEvent::Raised,
+        }),
+    }
+    .canonical_bytes()
+    .unwrap()
+}
+
+fn writer_obs(seq: u64) -> Vec<u8> {
+    Record {
+        schema: Schema,
+        producer: Producer::Writer,
+        producer_seq: JsInt::new(seq).unwrap(),
+        service: Ident::new("corbet.cot.writer@test").unwrap(),
+        at_ns: Nanos(1_766_102_400_000_000_000 + seq),
+        recorded_at_ns: Nanos(1_766_102_400_500_000_000 + seq),
+        refs: vec![],
+        body: Body::ObservedElsewhere(journal::record::ObservedElsewhere {
+            source: Ident::new("relay").unwrap(),
+            observation_hash: Hex32(Hash([2; 32])),
+        }),
+    }
+    .canonical_bytes()
+    .unwrap()
+}
+
+#[test]
+fn peer_group_enforced_accepts_its_producer_and_refuses_others() {
+    let base = scratch("serve-peergroup");
+    let store_dir = base.join("store");
+    let seed = base.join("seed");
+    write_0600(&seed, &fixture_seed());
+    let gid = my_gid().to_string();
+    let args = serve_args(
+        &base,
+        &format!("fixture:{}", seed.display()),
+        &[
+            "--allow-fixture-signer",
+            "--peer-group",
+            &format!("{gid}=r"),
+        ],
+        Some(&store_dir),
+    );
+    let socket = PathBuf::from(&args[args.iter().position(|a| a == "--socket").unwrap() + 1]);
+    let mut srv = spawn_serve(&args, &[]);
+    srv.wait_for_socket();
+    srv.wait_line("peer_auth\tenforced groups 1", Duration::from_secs(20));
+    // Its producer appends; another producer is refused by name.
+    let ans = append_once(&socket, &[verdict("svc.a", 1, "first")]);
+    assert_eq!(ans["results"][0]["status"], "appended", "{ans}");
+    let ans = append_once(&socket, &[alert_n("corbet.cot.n@test", 1)]);
+    assert_eq!(ans["results"][0]["status"], "refused", "{ans}");
+    assert_eq!(
+        ans["results"][0]["reason"], "unauthorized_producer",
+        "{ans}"
+    );
+    let ans = append_once(&socket, &[writer_obs(1)]);
+    assert_eq!(ans["results"][0]["reason"], "reserved_producer", "{ans}");
+    // The one appended record signs, uploads, and verifies consistent.
+    let _note = wait_checkpoint(&store_dir);
+    assert_consistent(&store_dir);
+    srv.kill("-TERM");
+    let (lines, code) = srv.finish();
+    assert_eq!(code, 0);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("peer_auth\tenforced groups 1")),
+        "{lines:?}"
+    );
+    assert_no_secrets(&lines);
+}
+
+#[test]
+fn peer_group_repeated_for_one_gid_unions_its_producers() {
+    let base = scratch("serve-peergroup-union");
+    let seed = base.join("seed");
+    write_0600(&seed, &fixture_seed());
+    let gid = my_gid().to_string();
+    let args = serve_args(
+        &base,
+        &format!("fixture:{}", seed.display()),
+        &[
+            "--allow-fixture-signer",
+            "--peer-group",
+            &format!("{gid}=r"),
+            "--peer-group",
+            &format!("{gid}=n"),
+        ],
+        None,
+    );
+    let socket = PathBuf::from(&args[args.iter().position(|a| a == "--socket").unwrap() + 1]);
+    let mut srv = spawn_serve(&args, &[]);
+    srv.wait_for_socket();
+    srv.wait_line("peer_auth\tenforced groups 1", Duration::from_secs(20));
+    let ans = append_once(&socket, &[verdict("svc.a", 1, "first")]);
+    assert_eq!(ans["results"][0]["status"], "appended", "{ans}");
+    let ans = append_once(&socket, &[alert_n("corbet.cot.n@test", 1)]);
+    assert_eq!(ans["results"][0]["status"], "appended", "{ans}");
+    srv.kill("-TERM");
+    let (_lines, code) = srv.finish();
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn peer_group_writer_and_malformed_specs_exit_2_at_startup() {
+    let base = scratch("serve-peergroup-bad");
+    let seed = base.join("seed");
+    write_0600(&seed, &fixture_seed());
+    let gid = my_gid().to_string();
+    for bad in [
+        format!("{gid}=writer"),
+        "badspec".to_string(),
+        "100=unknown".to_string(),
+        "100=".to_string(),
+        "notanumber=r".to_string(),
+    ] {
+        let args = serve_args(
+            &base,
+            &format!("fixture:{}", seed.display()),
+            &["--allow-fixture-signer", "--peer-group", &bad],
+            None,
+        );
+        let mut full: Vec<String> = vec!["serve".to_string()];
+        full.extend(args.iter().cloned());
+        let refs: Vec<&str> = full.iter().map(|s| s.as_str()).collect();
+        let (code, _out, err) = cotj(&refs);
+        assert_eq!(code, 2, "{bad}: {err}");
+        assert!(err.contains("--peer-group"), "{bad}: {err}");
+    }
+}
+
+#[test]
+fn peer_group_other_gid_closes_the_connecting_client_at_once() {
+    let base = scratch("serve-peergroup-other");
+    let seed = base.join("seed");
+    write_0600(&seed, &fixture_seed());
+    let other = my_gid().wrapping_add(1).to_string();
+    let args = serve_args(
+        &base,
+        &format!("fixture:{}", seed.display()),
+        &[
+            "--allow-fixture-signer",
+            "--peer-group",
+            &format!("{other}=r"),
+        ],
+        None,
+    );
+    let socket = PathBuf::from(&args[args.iter().position(|a| a == "--socket").unwrap() + 1]);
+    let mut srv = spawn_serve(&args, &[]);
+    srv.wait_for_socket();
+    srv.wait_line("peer_auth\tenforced groups 1", Duration::from_secs(20));
+    let mut s = UnixStream::connect(&socket).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    // The server may close before the write lands: a broken pipe here IS the refusal.
+    let _ = writeln!(s, "{}", batch_line(&[verdict("svc.a", 1, "first")]));
+    let mut r = BufReader::new(s.try_clone().unwrap());
+    let mut line = String::new();
+    let n = r
+        .read_line(&mut line)
+        .expect("unauthorized peer must be closed, not answered");
+    assert_eq!(n, 0, "unauthorized peer got an answer: {line:?}");
+    srv.kill("-TERM");
+    let (_lines, code) = srv.finish();
+    assert_eq!(code, 0);
+}

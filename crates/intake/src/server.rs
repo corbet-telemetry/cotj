@@ -15,8 +15,18 @@
 //! The socket file is made with mode 0660: owned by the writer's user, usable by the group the
 //! producers share. The writer's lock on the log (held by the [`Intake`]'s log) is what keeps two
 //! writers apart, so a stale socket file left by a crash is simply replaced.
+//!
+//! When the server is started with [`crate::peer::PeerPolicy::ByGid`] (see
+//! [`Server::start_shared_with_policy`]), the accept loop also reads each peer's credentials
+//! (`SO_PEERCRED`, [`crate::peer::peer_cred`]) before spawning a worker: a peer whose group is
+//! not configured, or whose credentials cannot be read, is closed at once and counted in
+//! [`Server::unauthorized_peers`]. A configured peer may then send only as its configured
+//! producers; anything else is refused per record with `unauthorized_producer` and stages
+//! nothing. [`crate::peer::PeerPolicy::AllowAll`] (the default) skips the check, leaving the
+//! socket file's mode as the sole gate.
 
 use crate::limits::Limits;
+use crate::peer::{PeerAccess, PeerPolicy};
 use crate::wire::{self, REQUEST};
 use crate::{Intake, Moment};
 use std::io::{self, Read, Write};
@@ -56,6 +66,9 @@ struct Refusals {
     stalled: Arc<AtomicU64>,
     /// Connections refused because the connection bound was reached.
     connections: Arc<AtomicU64>,
+    /// Peers closed at once because their group is not configured (or their
+    /// credentials could not be read) under a [`PeerPolicy::ByGid`] server.
+    unauthorized_peers: Arc<AtomicU64>,
 }
 
 impl Refusals {
@@ -64,6 +77,7 @@ impl Refusals {
             overlong: Arc::new(AtomicU64::new(0)),
             stalled: Arc::new(AtomicU64::new(0)),
             connections: Arc::new(AtomicU64::new(0)),
+            unauthorized_peers: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -72,6 +86,7 @@ impl Refusals {
             overlong: self.overlong.clone(),
             stalled: self.stalled.clone(),
             connections: self.connections.clone(),
+            unauthorized_peers: self.unauthorized_peers.clone(),
         }
     }
 }
@@ -85,6 +100,9 @@ struct Workers {
     live: Arc<AtomicUsize>,
     /// The length of the accept loop's handle list, as of its last accept.
     handles: Arc<AtomicUsize>,
+    /// The peer policy the accept loop enforces (also kept here so the counters
+    /// and the policy travel together into the accept thread).
+    policy: PeerPolicy,
 }
 
 /// Counts a worker out of [`Workers::live`] when it ends, however it ends.
@@ -119,11 +137,26 @@ impl Server {
     /// of the same lock (see [`Server::intake_handle`]) so a second thread can sign and
     /// upload from the durable head while batches are appended. `stop` still returns the
     /// intake only when no other clone survives; callers that hold one must drop it first.
+    /// No peer authentication: see [`Server::start_shared_with_policy`].
     pub fn start_shared(
         path: &Path,
         intake: Arc<Mutex<Intake>>,
         tick: Duration,
         limits: Limits,
+    ) -> io::Result<Server> {
+        Self::start_shared_with_policy(path, intake, tick, limits, PeerPolicy::AllowAll)
+    }
+
+    /// Like [`Server::start_shared`], with a [`PeerPolicy`]: under
+    /// [`PeerPolicy::ByGid`] every peer's group (`SO_PEERCRED`) must be configured
+    /// before a worker starts (fail closed; see the module docs), and each peer
+    /// may then send only as its configured producers.
+    pub fn start_shared_with_policy(
+        path: &Path,
+        intake: Arc<Mutex<Intake>>,
+        tick: Duration,
+        limits: Limits,
+        policy: PeerPolicy,
     ) -> io::Result<Server> {
         match std::fs::symlink_metadata(path) {
             Ok(m) if m.file_type().is_socket() => std::fs::remove_file(path)?,
@@ -144,6 +177,7 @@ impl Server {
         let workers = Workers {
             live: Arc::new(AtomicUsize::new(0)),
             handles: Arc::new(AtomicUsize::new(0)),
+            policy,
         };
         let accept = {
             let (stop, intake, refusals, workers) = (
@@ -222,6 +256,13 @@ impl Server {
         self.refusals.connections.load(Ordering::SeqCst)
     }
 
+    /// Peers closed at once under a [`PeerPolicy::ByGid`] server because their
+    /// group is not configured or their credentials could not be read (no worker
+    /// was spawned for them).
+    pub fn unauthorized_peers(&self) -> u64 {
+        self.refusals.unauthorized_peers.load(Ordering::SeqCst)
+    }
+
     /// Connection workers that have started and not yet exited. A worker ends once its peer has
     /// closed (or a bound closed it); it is *reaped* from the handle list at the next accept.
     pub fn live_workers(&self) -> usize {
@@ -287,6 +328,28 @@ fn accept_loop(
             drop(stream);
             continue;
         }
+        // Peer authentication, before any worker exists: under `ByGid` the peer's
+        // group must be configured, and unreadable credentials refuse just like an
+        // unconfigured group (fail closed). The allowed producer set rides along
+        // to the worker; `AllowAll` passes `None` and reads no credentials.
+        let allowed = match &workers.policy {
+            PeerPolicy::AllowAll => None,
+            PeerPolicy::ByGid(_) => match crate::peer::peer_cred(&stream) {
+                Ok(cred) => match workers.policy.allowed_for(cred.gid) {
+                    PeerAccess::AllowSet(set) => Some(std::sync::Arc::new(set)),
+                    _ => {
+                        refusals.unauthorized_peers.fetch_add(1, Ordering::SeqCst);
+                        drop(stream);
+                        continue;
+                    }
+                },
+                Err(_) => {
+                    refusals.unauthorized_peers.fetch_add(1, Ordering::SeqCst);
+                    drop(stream);
+                    continue;
+                }
+            },
+        };
         let Ok(handle) = stream.try_clone() else {
             continue;
         };
@@ -313,6 +376,7 @@ fn accept_loop(
                 clock,
                 limits,
                 &worker_refusals,
+                allowed.as_deref(),
             )
         });
         connections.push((handle, worker));
@@ -336,6 +400,7 @@ fn serve(
     clock: Clock,
     limits: Limits,
     refusals: &Refusals,
+    allowed: Option<&std::collections::BTreeSet<journal::record::Producer>>,
 ) {
     let Ok(mut writer) = reader.try_clone() else {
         let _ = handle.shutdown(std::net::Shutdown::Both);
@@ -385,7 +450,7 @@ fn serve(
                     wire::error_line(&format!("unknown request {:?}", parsed.request_name()))
                 } else {
                     let mut guard = lock(intake);
-                    parsed.append_to(&mut guard, clock.now())
+                    parsed.append_to_for(&mut guard, allowed, clock.now())
                 }
             }
             Err(e) => e.to_error_line(&limits),

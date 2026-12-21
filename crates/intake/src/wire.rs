@@ -28,11 +28,13 @@
 
 use crate::limits::Limits;
 use crate::{Answer, Intake, Moment, Outcome};
+use journal::record::Producer;
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::fmt;
 
 /// The request name and version.
@@ -121,8 +123,19 @@ impl ParsedRequest<'_> {
     /// holds the intake lock for exactly this; parsing (and with it the batch-bound check)
     /// happened before the lock was taken.
     pub(crate) fn append_to(self, intake: &mut Intake, now: Moment) -> String {
+        self.append_to_for(intake, None, now)
+    }
+
+    /// Append this already-parsed batch on behalf of a peer allowed to send only
+    /// as `allowed`'s producers, and give the response line.
+    pub(crate) fn append_to_for(
+        self,
+        intake: &mut Intake,
+        allowed: Option<&BTreeSet<Producer>>,
+        now: Moment,
+    ) -> String {
         let records: Vec<&[u8]> = self.records.iter().map(|r| r.get().as_bytes()).collect();
-        match intake.append(&records, now) {
+        match intake.append_batch_for(&records, allowed, now) {
             Ok(answer) => answer_line(&answer),
             Err(e) => error_line(&e.to_string()),
         }

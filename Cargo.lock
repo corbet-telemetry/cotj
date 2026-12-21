@@ -276,6 +276,7 @@ name = "intake"
 version = "0.1.0"
 dependencies = [
  "journal",
+ "libc",
  "serde",
  "serde_json",
  "serde_json_canonicalizer",
