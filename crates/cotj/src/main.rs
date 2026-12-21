@@ -13,6 +13,7 @@ mod cli;
 mod limits;
 mod secret;
 mod signer;
+mod wake;
 
 use std::io::Write;
 use std::process::ExitCode;

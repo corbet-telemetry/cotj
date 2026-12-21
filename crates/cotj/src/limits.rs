@@ -61,3 +61,21 @@ pub const FIXTURE_SEED_BYTES: usize = 32;
 /// Refusing a longer file while reading keeps a mistyped path from buffering a whole
 /// other file into memory. Source: `journal::note::Verifier::from_vkey`.
 pub const VKEY_MAX_BYTES: usize = 4096;
+
+/// How long one `command:` verify-wake invocation may run.
+///
+/// Need: well inside the 60 s interval, so a hung wake program cannot hold the loop for a
+/// whole cycle, let alone the intake, which it never holds. The wake program only reports
+/// one signed size/root (in the deployment it creates the verifier Job); seconds are
+/// generous for that and still leave the rest of the interval for the next upload —
+/// mirroring [`SIGNER_TIMEOUT`]. Source: the interval above (cut 3, [J-13]).
+pub const VERIFY_WAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The longest answer a `command:` verify-wake program may write to stdout, in bytes.
+///
+/// Need: a wake program answers nothing of substance — at most a short status line — and
+/// buffering an unbounded answer would let a misbehaving program grow the writer's memory
+/// without limit. 4096 bytes is far above any status answer a wake needs and still a hard
+/// bound while reading. Source: the wake request is one line carrying a `u64` size and a
+/// 64-hex-digit root (see `wake`); no answer content is consumed, only its length bound.
+pub const VERIFY_WAKE_MAX_ANSWER_BYTES: usize = 4096;

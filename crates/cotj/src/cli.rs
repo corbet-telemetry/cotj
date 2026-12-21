@@ -38,7 +38,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use store::FsLog;
 use upload::{DirStore, ObjectStore, S3Config, S3Store, UploadError, Uploaded, Uploader};
 
-pub const SERVE_USAGE: &str = "usage: cotj serve --dir <log dir> --socket <path> --origin <origin> --env <environment> [--signer <spec>] [--vkey <vkey|@file>] [--interval <seconds>] [--retry-window <seconds>] [--signing-gap-bound <seconds>] [--peer-group <gid>=<producer[,producer...]> ...] [--allow-fixture-signer] [--s3 <endpoint> --bucket <bucket> [--prefix <p>] [--region <r>] | --store dir:<directory> --allow-dir-store]";
+pub const SERVE_USAGE: &str = "usage: cotj serve --dir <log dir> --socket <path> --origin <origin> --env <environment> [--signer <spec>] [--vkey <vkey|@file>] [--interval <seconds>] [--retry-window <seconds>] [--signing-gap-bound <seconds>] [--verify-wake <spec>] [--peer-group <gid>=<producer[,producer...]> ...] [--allow-fixture-signer] [--s3 <endpoint> --bucket <bucket> [--prefix <p>] [--region <r>] | --store dir:<directory> --allow-dir-store]";
 pub const UPLOAD_USAGE: &str = "usage: cotj upload --dir <log dir> --origin <origin> --vkey <vkey|@file> (--s3 <endpoint> --bucket <bucket> [--prefix <p>] [--region <r>] | --store dir:<directory> --allow-dir-store)";
 
 /// Default producer retry window when `--retry-window` is not given, in seconds.
@@ -308,6 +308,8 @@ pub struct ServeArgs {
     pub env_name: String,
     /// `--signer` spec, if any.
     pub signer_spec: Option<String>,
+    /// `--verify-wake` program, if any (the `command:<program>` remainder).
+    pub verify_wake: Option<String>,
     /// `--vkey` spec, if any.
     pub vkey_spec: Option<String>,
     /// Sign/upload interval.
@@ -391,12 +393,25 @@ fn peer_policy(groups: &[(u32, BTreeSet<Producer>)]) -> Result<PeerPolicy, Strin
     PeerPolicy::from_gid_map(map)
 }
 
+/// The `--verify-wake` value: `command:<program>` — the same shape as
+/// `--signer command:`. An empty program or any other shape refuses at startup.
+fn parse_verify_wake(spec: &str) -> Result<String, String> {
+    match spec.strip_prefix("command:") {
+        Some(program) if !program.is_empty() => Ok(program.to_string()),
+        Some(_) => Err("--verify-wake command: needs a program path".into()),
+        None => Err(format!(
+            "--verify-wake {spec:?}: expected command:<program>"
+        )),
+    }
+}
+
 fn parse_serve(args: &[String]) -> Result<ServeArgs, String> {
     let mut dir = None;
     let mut socket = None;
     let mut origin = None;
     let mut env_name = None;
     let mut signer_spec = None;
+    let mut verify_wake = None;
     let mut vkey_spec = None;
     let mut interval_secs: Option<u64> = None;
     let mut retry_secs: Option<u64> = None;
@@ -417,6 +432,10 @@ fn parse_serve(args: &[String]) -> Result<ServeArgs, String> {
             "--origin" => origin = it.next(),
             "--env" => env_name = it.next(),
             "--signer" => signer_spec = it.next(),
+            "--verify-wake" => {
+                let v = it.next().ok_or("--verify-wake needs a value")?;
+                verify_wake = Some(parse_verify_wake(&v)?);
+            }
             "--vkey" => vkey_spec = it.next(),
             "--interval" => interval_secs = parse_u64_flag(&mut it, "--interval")?,
             "--retry-window" => retry_secs = parse_u64_flag(&mut it, "--retry-window")?,
@@ -460,6 +479,7 @@ fn parse_serve(args: &[String]) -> Result<ServeArgs, String> {
         origin,
         env_name,
         signer_spec,
+        verify_wake,
         vkey_spec,
         interval: Duration::from_secs(interval_secs.unwrap_or(INTERVAL_DEFAULT.as_secs())),
         retry_window: Duration::from_secs(retry_secs.unwrap_or(RETRY_WINDOW_DEFAULT_SECS)),
@@ -514,6 +534,45 @@ fn upload_pass<S: ObjectStore>(
         retry: Default::default(),
     }
     .upload()
+}
+
+/// The signed root at `size`, read from the just-published signed checkpoint
+/// `checkpoints/<size>` in `dir` through the verifier (never recomputed, never the
+/// unsigned head). With a verifier the note must open and carry that size; without one
+/// the checkpoint body is parsed plainly.
+fn signed_root_at(
+    dir: &Path,
+    size: u64,
+    verifier: Option<&Verifier>,
+) -> Result<journal::Hash, String> {
+    let path = dir.join("checkpoints").join(size.to_string());
+    let note = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let text = String::from_utf8(note)
+        .map_err(|_| format!("{}: checkpoint is not UTF-8", path.display()))?;
+    let cp = match verifier {
+        Some(v) => v
+            .open(text.as_bytes())
+            .map_err(|e| format!("{}: {e}", path.display()))?,
+        None => {
+            let body = text
+                .split_once("\n\n")
+                .map_or(text.as_str(), |(body, _)| body);
+            let body = if body.ends_with('\n') {
+                body.to_string()
+            } else {
+                format!("{body}\n")
+            };
+            Checkpoint::parse(&body).map_err(|e| format!("{}: {e}", path.display()))?
+        }
+    };
+    if cp.size != size {
+        return Err(format!(
+            "{}: checkpoint has size {}",
+            path.display(),
+            cp.size
+        ));
+    }
+    Ok(cp.root)
 }
 
 /// `cotj serve ...`: runs until SIGTERM/SIGINT (exit 0). Usage/startup errors exit 2.
@@ -846,6 +905,38 @@ fn run_serve_inner(
                                 "uploaded\told {} new {} puts {}",
                                 u.old, u.new, u.puts
                             );
+                            // One wake per pass that advanced the remote signed size,
+                            // carrying the just-uploaded signed size and that size's
+                            // root (read from the published checkpoint, never the
+                            // unsigned head). Outside the intake lock, after the pass,
+                            // like the signer/store calls; a failed wake is reported
+                            // and never fatal — the next advancing pass covers it.
+                            if cfg.verify_wake.is_some() && u.new > u.old {
+                                match signed_root_at(&cfg.dir, u.new, Some(v)) {
+                                    Ok(root) => {
+                                        match crate::wake::send_wake(
+                                            cfg.verify_wake.as_deref(),
+                                            u.new,
+                                            &root,
+                                        ) {
+                                            crate::wake::WakeOutcome::Sent => {
+                                                let _ = writeln!(
+                                                    out,
+                                                    "verify_wake_sent\tsize {}",
+                                                    u.new
+                                                );
+                                            }
+                                            crate::wake::WakeOutcome::Failed(r) => {
+                                                let _ = writeln!(out, "verify_wake_failed\t{r}");
+                                            }
+                                            crate::wake::WakeOutcome::Skipped => {}
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let _ = writeln!(out, "verify_wake_failed\t{e}");
+                                    }
+                                }
+                            }
                             if upload_failure.take().is_some() {
                                 let _ = writeln!(
                                     out,

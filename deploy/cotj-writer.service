@@ -27,6 +27,10 @@ ExecStart=/usr/bin/cotj serve --dir /srv/cotj/log --socket /run/cotj/journal.soc
 # send only as its own producers, e.g.:
 #   --peer-group 1001=r --peer-group 1002=q,l --peer-group 1003=n
 # Without any --peer-group the socket file's mode is the only gate.
+# Verify wake (proposal): when the verifier Job placement is decided, add one
+# --verify-wake command:<program> line so an advancing upload asks for verification, e.g.:
+#   --verify-wake command:/usr/bin/PROPOSED-WAKE-PROGRAM
+# The program's job (creating the verifier Job) is deployment, outside this repository.
 ProtectSystem=strict
 ReadWritePaths=/srv/cotj/log /run/cotj
 NoNewPrivileges=true

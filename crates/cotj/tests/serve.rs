@@ -1692,3 +1692,198 @@ fn peer_group_other_gid_closes_the_connecting_client_at_once() {
     let (_lines, code) = srv.finish();
     assert_eq!(code, 0);
 }
+
+/// A stub wake program: captures its stdin to `capture` (append) and, per its `mode`
+/// file next to it (`ok` | `fail` | `flipfail`), answers accordingly — `flipfail`
+/// exits 1 until a `ready` file appears. The program path is `<wake_dir>/wake.sh`.
+fn stub_wake_program(dir: &Path) -> PathBuf {
+    let prog = dir.join("wake.sh");
+    fs::write(
+        &prog,
+        format!(
+            "#!/bin/sh\n\
+             cat >> \"{}\"\n\
+             mode=$(cat \"{}\" 2>/dev/null || echo ok)\n\
+             if [ \"$mode\" = fail ]; then exit 1; fi\n\
+             if [ \"$mode\" = flipfail ] && [ ! -e \"{}\" ]; then exit 1; fi\n\
+             exit 0\n",
+            dir.join("capture").display(),
+            dir.join("mode").display(),
+            dir.join("ready").display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&prog, fs::Permissions::from_mode(0o755)).unwrap();
+    prog
+}
+
+/// The signed root at `size` in the dir store, read through the store and verified
+/// with the fixture verifier, so the expected root is the signed one, not a guess.
+fn signed_root_at(store_dir: &Path, size: u64) -> String {
+    let store = DirStore::open(store_dir).unwrap();
+    let bytes = store
+        .get(&format!("checkpoints/{size}"))
+        .unwrap()
+        .expect("the per-size checkpoint object is in the store");
+    let text = String::from_utf8(bytes).unwrap();
+    let cp = verifier().open(text.as_bytes()).unwrap();
+    assert_eq!(cp.size, size);
+    cp.root.to_hex()
+}
+
+#[test]
+fn serve_sends_one_wake_per_advancing_upload() {
+    let base = scratch("serve-wake-ok");
+    let store_dir = base.join("store");
+    let seed = base.join("seed");
+    write_0600(&seed, &fixture_seed());
+    let wake_dir = base.join("wake");
+    fs::create_dir_all(&wake_dir).unwrap();
+    fs::write(wake_dir.join("mode"), "ok").unwrap();
+    let wake_prog = stub_wake_program(&wake_dir);
+    let capture = wake_dir.join("capture");
+    let args = serve_args(
+        &base,
+        &format!("fixture:{}", seed.display()),
+        &[
+            "--allow-fixture-signer",
+            "--verify-wake",
+            &format!("command:{}", wake_prog.display()),
+        ],
+        Some(&store_dir),
+    );
+    let socket = PathBuf::from(&args[args.iter().position(|a| a == "--socket").unwrap() + 1]);
+    let mut srv = spawn_serve(&args, &[]);
+    srv.wait_for_socket();
+    let ans = append_once(&socket, &[verdict("svc.w", 1, "first")]);
+    assert_eq!(ans["tree_size"], 1);
+    srv.wait_line("verify_wake_sent\tsize 1", Duration::from_secs(20));
+    let root1 = signed_root_at(&store_dir, 1);
+    let want1 =
+        format!("{{\"wake\":\"corbet.cot.journal.verify/1.0\",\"size\":1,\"root\":\"{root1}\"}}\n");
+    assert_eq!(fs::read_to_string(&capture).unwrap(), want1);
+    // A second cycle with no new size sends no further wake (capture unchanged),
+    // even after more than one interval.
+    std::thread::sleep(Duration::from_millis(2200));
+    assert_eq!(fs::read_to_string(&capture).unwrap(), want1);
+    // The next advancing upload sends exactly one newer wake.
+    let ans = append_once(&socket, &[verdict("svc.w", 2, "first")]);
+    assert_eq!(ans["tree_size"], 2);
+    srv.wait_line("verify_wake_sent\tsize 2", Duration::from_secs(20));
+    let root2 = signed_root_at(&store_dir, 2);
+    let want2 =
+        format!("{{\"wake\":\"corbet.cot.journal.verify/1.0\",\"size\":2,\"root\":\"{root2}\"}}\n");
+    assert_eq!(
+        fs::read_to_string(&capture).unwrap(),
+        format!("{want1}{want2}")
+    );
+    srv.kill("-TERM");
+    let (lines, code) = srv.finish();
+    assert_eq!(code, 0);
+    assert_no_secrets(&lines);
+}
+
+#[test]
+fn serve_failed_wake_never_stops_recording_and_next_upload_retries() {
+    let base = scratch("serve-wake-fail");
+    let store_dir = base.join("store");
+    let seed = base.join("seed");
+    write_0600(&seed, &fixture_seed());
+    let wake_dir = base.join("wake");
+    fs::create_dir_all(&wake_dir).unwrap();
+    fs::write(wake_dir.join("mode"), "flipfail").unwrap();
+    let wake_prog = stub_wake_program(&wake_dir);
+    let capture = wake_dir.join("capture");
+    let args = serve_args(
+        &base,
+        &format!("fixture:{}", seed.display()),
+        &[
+            "--allow-fixture-signer",
+            "--verify-wake",
+            &format!("command:{}", wake_prog.display()),
+        ],
+        Some(&store_dir),
+    );
+    let socket = PathBuf::from(&args[args.iter().position(|a| a == "--socket").unwrap() + 1]);
+    let mut srv = spawn_serve(&args, &[]);
+    srv.wait_for_socket();
+    let ans = append_once(&socket, &[verdict("svc.w", 1, "first")]);
+    assert_eq!(ans["tree_size"], 1);
+    srv.wait_line("verify_wake_failed", Duration::from_secs(20));
+    // Intake keeps acknowledging while the wake fails.
+    let ans = append_once(&socket, &[verdict("svc.w", 2, "first")]);
+    assert_eq!(ans["tree_size"], 2);
+    // The wake program heals; the next advancing upload retries with the newer size.
+    fs::write(wake_dir.join("ready"), "").unwrap();
+    srv.wait_line("verify_wake_sent\tsize 2", Duration::from_secs(20));
+    let root2 = signed_root_at(&store_dir, 2);
+    let captured = fs::read_to_string(&capture).unwrap();
+    assert!(
+        captured.contains(&format!("\"size\":2,\"root\":\"{root2}\"")),
+        "the retry wake carries the newer size/root: {captured:?}"
+    );
+    srv.kill("-TERM");
+    let (lines, code) = srv.finish();
+    assert_eq!(code, 0);
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|l| l.contains("verify_wake_failed"))
+            .count(),
+        1,
+        "{lines:?}"
+    );
+    assert_no_secrets(&lines);
+}
+
+#[test]
+fn serve_verify_wake_bad_specs_exit_2_at_startup() {
+    for spec in ["bogus-spec", "command:"] {
+        let base = scratch(&format!("serve-wake-bad-{}", spec.replace(':', "-")));
+        let seed = base.join("seed");
+        write_0600(&seed, &fixture_seed());
+        let args = serve_args(
+            &base,
+            &format!("fixture:{}", seed.display()),
+            &["--allow-fixture-signer", "--verify-wake", spec],
+            None,
+        );
+        let mut full: Vec<&str> = vec!["serve"];
+        full.extend(args.iter().map(String::as_str));
+        let (code, _out, err) = cotj(&full);
+        assert_eq!(code, 2, "{spec}: {err}");
+        assert!(
+            err.contains("--verify-wake"),
+            "{spec}: stderr names the flag: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn serve_without_verify_wake_prints_no_wake_lines() {
+    let base = scratch("serve-wake-absent");
+    let store_dir = base.join("store");
+    let seed = base.join("seed");
+    write_0600(&seed, &fixture_seed());
+    let args = serve_args(
+        &base,
+        &format!("fixture:{}", seed.display()),
+        &["--allow-fixture-signer"],
+        Some(&store_dir),
+    );
+    let socket = PathBuf::from(&args[args.iter().position(|a| a == "--socket").unwrap() + 1]);
+    let mut srv = spawn_serve(&args, &[]);
+    srv.wait_for_socket();
+    let ans = append_once(&socket, &[verdict("svc.w", 1, "first")]);
+    assert_eq!(ans["tree_size"], 1);
+    let _note = wait_checkpoint(&store_dir);
+    std::thread::sleep(Duration::from_millis(1300));
+    srv.kill("-TERM");
+    let (lines, code) = srv.finish();
+    assert_eq!(code, 0);
+    assert!(
+        !lines.iter().any(|l| l.contains("verify_wake")),
+        "no wake line without the flag: {lines:?}"
+    );
+    assert_no_secrets(&lines);
+}
