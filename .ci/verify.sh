@@ -8,8 +8,10 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 # A short temporary directory: a Unix socket path must fit `sun_path` (107 bytes on Linux), and the
 # tests put sockets under it with names shorter than 40 bytes.
 tmp=$(mktemp -d /tmp/c.XXXX)
-# a Go module cache can hold read-only trees: open it before removing
-trap 'chmod -R u+w "$tmp" 2>/dev/null || true; rm -rf "$tmp"' EXIT
+# a Go module cache can hold read-only trees: open it before removing.
+# Best-effort only: a file recreated in $tmp while rm runs (harness activity around the
+# gate) makes rm report "Directory not empty"; cleanup must not flip a passing gate to 1.
+trap 'chmod -R u+w "$tmp" 2>/dev/null || true; rm -rf "$tmp" 2>/dev/null || true' EXIT
 if [ $((${#tmp} + 40)) -gt 107 ]; then
   echo "verify: $tmp is too long for a Unix socket path (107 bytes with a 40 byte name)" >&2
   exit 1

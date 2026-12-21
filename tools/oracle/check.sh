@@ -8,7 +8,7 @@ root=$(dirname "$(dirname "$here")")
 golden=$root/crates/store/tests/golden_log
 vkey=$root/crates/store/tests/golden.vkey
 work=${TMPDIR:-/tmp}/oracle-check.$$
-trap 'rm -rf "$work"' EXIT
+trap 'rm -rf "$work" 2>/dev/null || true' EXIT
 mkdir -p "$work"
 # A module cache of our own: the shared one is read-only. Set COTJ_GOMODCACHE to keep it between runs.
 export GOMODCACHE=${COTJ_GOMODCACHE:-$work/gomod} GOFLAGS=-modcacherw
