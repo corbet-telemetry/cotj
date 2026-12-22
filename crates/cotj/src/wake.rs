@@ -151,38 +151,14 @@ pub fn run_wake_program(program: &str, text: &str, timeout: Duration) -> WakeOut
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
-    use std::path::PathBuf;
-    use std::sync::OnceLock;
 
     /// The one wake program every case runs: a shell script whose behaviour is read from
     /// the `mode` file next to the symlink it is started through (`ok` | `fail` |
     /// `long` | `sleep`), so each case owns its mode and the cases can run in parallel.
-    /// Written once, before any case starts it, so no case executes a file another
-    /// thread still has open for writing.
-    fn shared_program() -> &'static PathBuf {
-        static PROGRAM: OnceLock<PathBuf> = OnceLock::new();
-        PROGRAM.get_or_init(|| {
-            let dir = std::env::temp_dir().join(format!("cotj-wake-unit-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            let program = dir.join("wake-program");
-            std::fs::write(
-                &program,
-                "#!/bin/sh\n\
-                 mode=$(cat \"$(dirname \"$0\")/mode\" 2>/dev/null || echo ok)\n\
-                 case \"$mode\" in\n\
-                 fail) cat >/dev/null; exit 1 ;;\n\
-                 long) cat >/dev/null; printf 'x%.0s' $(seq 1 5000); exit 0 ;;\n\
-                 sleep) sleep 10 ;;\n\
-                 *) cat >/dev/null; exit 0 ;;\n\
-                 esac\n",
-            )
-            .unwrap();
-            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-            program
-        })
-    }
+    /// It is a committed file: no test process writes a program it then executes, because a
+    /// child forked by another thread meanwhile holds the write handle and the execution
+    /// fails with "Text file busy".
+    const PROGRAM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/wake-mode");
 
     /// A wake program behaving per `mode`, and its path (`command:`-less, exactly as
     /// `run_wake_program` spawns it).
@@ -193,7 +169,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("mode"), mode).unwrap();
         let link = dir.join("wake");
-        std::os::unix::fs::symlink(shared_program(), &link).unwrap();
+        std::os::unix::fs::symlink(PROGRAM, &link).unwrap();
         link.to_string_lossy().into_owned()
     }
 

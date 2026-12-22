@@ -1,0 +1,10 @@
+#!/bin/sh
+# Wake program for the serve cases: appends its stdin to `capture`, then answers as the
+# file `mode` says (ok | fail | flipfail; flipfail fails until `ready` exists). All three
+# files sit next to the path it was started by.
+dir=$(dirname "$0")
+cat >> "$dir/capture"
+mode=$(cat "$dir/mode" 2>/dev/null || echo ok)
+if [ "$mode" = fail ]; then exit 1; fi
+if [ "$mode" = flipfail ] && [ ! -e "$dir/ready" ]; then exit 1; fi
+exit 0

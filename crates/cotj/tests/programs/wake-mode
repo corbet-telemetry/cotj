@@ -1,0 +1,10 @@
+#!/bin/sh
+# Wake program for the unit cases: behaves as the file `mode` next to the path it was
+# started by says (ok | fail | long | sleep).
+mode=$(cat "$(dirname "$0")/mode" 2>/dev/null || echo ok)
+case "$mode" in
+fail) cat >/dev/null; exit 1 ;;
+long) cat >/dev/null; printf 'x%.0s' $(seq 1 5000); exit 0 ;;
+sleep) sleep 10 ;;
+*) cat >/dev/null; exit 0 ;;
+esac

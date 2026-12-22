@@ -169,31 +169,13 @@ pub fn fixture_from_seed_file(path: &Path, name: &str) -> Result<Ed25519Signer, 
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
-    use std::path::PathBuf;
-    use std::sync::OnceLock;
 
     /// The one signer program every case runs: it prints the file `answer` that sits next to
     /// the path it was started by. Each case starts it through its own symlink, so each case
-    /// owns its `answer` and the cases can run in parallel. The program is written once
-    /// (before any case starts it), so no case executes a file another thread still has open
-    /// for writing.
-    fn shared_program() -> &'static Path {
-        static PROGRAM: OnceLock<PathBuf> = OnceLock::new();
-        PROGRAM.get_or_init(|| {
-            let dir = std::env::temp_dir().join(format!("cotj-signer-unit-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            let program = dir.join("answer-printer");
-            std::fs::write(
-                &program,
-                "#!/bin/sh\nexec cat \"$(dirname \"$0\")/answer\"\n",
-            )
-            .unwrap();
-            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-            program
-        })
-    }
+    /// owns its `answer` and the cases can run in parallel. It is a committed file: no test
+    /// process writes a program it then executes, because a child forked by another thread
+    /// meanwhile holds the write handle and the execution fails with "Text file busy".
+    const PROGRAM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/answer-printer");
 
     /// A signer program that answers exactly `answer` and exits 0, and the directory it lives in.
     fn answering(name: &str, answer: &[u8]) -> String {
@@ -203,7 +185,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("answer"), answer).unwrap();
         let link = dir.join("signer");
-        std::os::unix::fs::symlink(shared_program(), &link).unwrap();
+        std::os::unix::fs::symlink(PROGRAM, &link).unwrap();
         link.to_string_lossy().into_owned()
     }
 

@@ -234,6 +234,16 @@ fn write_0600(path: &Path, bytes: &[u8]) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
 }
 
+/// Puts the committed program `tests/programs/<name>` at `path` as a symlink. A program a
+/// case executes is never written by the test process: a child forked by another thread
+/// meanwhile holds the write handle and the execution fails with "Text file busy".
+fn link_program(name: &str, path: &Path) {
+    let program = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/programs")
+        .join(name);
+    std::os::unix::fs::symlink(program, path).unwrap();
+}
+
 /// The working `command:` signer for the tests: a pure-python RFC 8032 Ed25519 signer
 /// (below) behind a shell wrapper, because `--signer command:<program>` takes one program
 /// path. Its behaviour is steered by a mode file next to it: ok | sealed | hang |
@@ -325,14 +335,10 @@ sys.stdout.buffer.write(sig)
 
 fn program_invocation(prog: &Path) -> String {
     // `command:<program>` is a single program path (no shell splitting in the product).
-    // Use a tiny shell wrapper as the program: it execs python3 -I on the script.
+    // The program is a symlink beside the script to a committed shell wrapper, which
+    // execs python3 -I on the script.
     let wrapper = prog.with_extension("sh");
-    fs::write(
-        &wrapper,
-        format!("#!/bin/sh\nexec python3 -I {} \"$@\"\n", prog.display()),
-    )
-    .unwrap();
-    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    link_program("python-signer", &wrapper);
     format!("command:{}", wrapper.display())
 }
 
@@ -1698,22 +1704,7 @@ fn peer_group_other_gid_closes_the_connecting_client_at_once() {
 /// exits 1 until a `ready` file appears. The program path is `<wake_dir>/wake.sh`.
 fn stub_wake_program(dir: &Path) -> PathBuf {
     let prog = dir.join("wake.sh");
-    fs::write(
-        &prog,
-        format!(
-            "#!/bin/sh\n\
-             cat >> \"{}\"\n\
-             mode=$(cat \"{}\" 2>/dev/null || echo ok)\n\
-             if [ \"$mode\" = fail ]; then exit 1; fi\n\
-             if [ \"$mode\" = flipfail ] && [ ! -e \"{}\" ]; then exit 1; fi\n\
-             exit 0\n",
-            dir.join("capture").display(),
-            dir.join("mode").display(),
-            dir.join("ready").display()
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&prog, fs::Permissions::from_mode(0o755)).unwrap();
+    link_program("wake-capture", &prog);
     prog
 }
 
