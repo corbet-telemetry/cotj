@@ -262,6 +262,7 @@ WRONG = {wrong_py}
 mode = open(MODE_FILE).read().strip() if os.path.exists(MODE_FILE) else "ok"
 open(MODE_FILE + ".calls", "a").write(mode + "\n")
 if mode == "hang":
+    open(MODE_FILE + ".pid", "w").write(str(os.getpid()) + "\n")
     time.sleep(60); sys.exit(0)
 if mode == "sealed":
     sys.exit(1)
@@ -603,16 +604,19 @@ fn hung_signer_does_not_hold_the_intake() {
     let socket = PathBuf::from(&args[args.iter().position(|a| a == "--socket").unwrap() + 1]);
     let mut srv = spawn_serve(&args, &[]);
     srv.wait_for_socket();
-    let t0 = Instant::now();
     let ans = append_once(&socket, &[verdict("svc.a", 1, "first")]);
     assert_eq!(ans["results"][0]["status"], "appended");
+    // A signer that cannot start holds nothing either: wait until ours is inside its hang.
+    let hanging = wait_hanging_signer(&signdir, Duration::from_secs(20));
+    let t0 = Instant::now();
+    let ans2 = append_once(&socket, &[verdict("svc.a", 2, "first")]);
+    assert_eq!(ans2["tree_size"], 2);
     // The signer bound is 10s; the intake must answer long before that.
     assert!(
         t0.elapsed() < Duration::from_secs(5),
         "intake held by hung signer"
     );
-    let ans2 = append_once(&socket, &[verdict("svc.a", 2, "first")]);
-    assert_eq!(ans2["tree_size"], 2);
+    assert!(hanging.exists(), "the signer was not hanging any more");
     srv.kill("-TERM");
     let (lines, code) = srv.finish();
     assert_eq!(code, 0);
@@ -643,8 +647,11 @@ fn wrong_key_signature_publishes_no_checkpoint() {
     srv.wait_for_socket();
     let ans = append_once(&socket, &[verdict("svc.a", 1, "first")]);
     assert_eq!(ans["results"][0]["status"], "appended");
-    // Give it a couple of intervals: no checkpoint may appear, locally or in the store.
-    std::thread::sleep(Duration::from_millis(2500));
+    // This reason is given only for a signature that was delivered and does not verify, so a
+    // signer that cannot start or fails does not pass for one that signs with the wrong key.
+    srv.wait_line("checkpoint does not verify", Duration::from_secs(30));
+    // It is asked again, and still no checkpoint may appear, locally or in the store.
+    wait_signer_calls(&signdir, 2, Duration::from_secs(60));
     let log_dir = base.join("log");
     assert!(
         !log_dir.join("checkpoint").exists(),
@@ -679,6 +686,20 @@ fn assert_one_line_per_state_change(lines: &[String], state_changes: usize) {
         state_changes,
         "expected {state_changes} failure line(s), one per state change: {lines:?}"
     );
+}
+
+/// Wait until the signer program in mode `hang` has said it is about to sleep, and give the
+/// `/proc` entry of its process.
+fn wait_hanging_signer(signdir: &Path, within: Duration) -> PathBuf {
+    let deadline = Instant::now() + within;
+    loop {
+        let said = fs::read_to_string(signdir.join("mode.pid")).unwrap_or_default();
+        if let Some(pid) = said.strip_suffix('\n') {
+            return Path::new("/proc").join(pid);
+        }
+        assert!(Instant::now() < deadline, "no signer is hanging");
+        std::thread::sleep(Duration::from_millis(25));
+    }
 }
 
 /// Wait until the signer program has been started at least `n` times (it appends a line to
