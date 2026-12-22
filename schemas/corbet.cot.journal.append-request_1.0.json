@@ -355,52 +355,6 @@
            "type"
           ],
           "additionalProperties": false
-         },
-         {
-          "type": "object",
-          "properties": {
-           "type": {
-            "const": "acknowledged"
-           },
-           "by": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 256,
-            "pattern": "^\\S+$",
-            "description": "1 to 256 bytes, no whitespace, no control character"
-           }
-          },
-          "required": [
-           "by",
-           "type"
-          ],
-          "additionalProperties": false
-         },
-         {
-          "type": "object",
-          "properties": {
-           "type": {
-            "const": "escalated"
-           },
-           "to": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 256,
-            "pattern": "^\\S+$",
-            "description": "1 to 256 bytes, no whitespace, no control character"
-           },
-           "after_s": {
-            "type": "integer",
-            "minimum": 0,
-            "maximum": 9007199254740991
-           }
-          },
-          "required": [
-           "after_s",
-           "to",
-           "type"
-          ],
-          "additionalProperties": false
          }
         ]
        },

@@ -15,8 +15,6 @@ const KINDS: &[&str] = &[
     "verdict_v",
     "rules_in_force",
     "alert_raised",
-    "alert_acknowledged",
-    "alert_escalated",
     "level",
     "decision",
     "observed_elsewhere",
@@ -85,20 +83,17 @@ fn constructed_record_matches_golden() {
     let rec = Record {
         schema: Schema,
         producer: Producer::N,
-        producer_seq: JsInt::new(3).unwrap(),
+        producer_seq: JsInt::new(1).unwrap(),
         service: ident("corbet.cot.n@production"),
         at_ns: Nanos(1_766_102_400_000_000_000),
         recorded_at_ns: Nanos(1_766_102_400_500_000_000),
         refs: vec![],
         body: Body::Alert(Alert {
             alert_id: ident("a-100"),
-            event: AlertEvent::Escalated {
-                to: ident("actor-2"),
-                after_s: JsInt::new(900).unwrap(),
-            },
+            event: AlertEvent::Raised,
         }),
     };
-    assert_eq!(rec.canonical_bytes().unwrap(), golden("alert_escalated"));
+    assert_eq!(rec.canonical_bytes().unwrap(), golden("alert_raised"));
 }
 
 #[test]
@@ -407,12 +402,6 @@ fn refuses_what_the_cut_forbids() {
         (
             "silence is not an alert event",
             mutate("alert_raised", |v| v["event"]["type"] = "silenced".into()),
-        ),
-        (
-            "acknowledged without actor",
-            mutate("alert_acknowledged", |v| {
-                v["event"].as_object_mut().unwrap().remove("by");
-            }),
         ),
         (
             "wrong producer",
@@ -761,4 +750,24 @@ fn duplicate_keys_are_refused() {
     let dup_at = canon.replacen("\"at_ns\":", "\"at_ns\":\"1\",\"at_ns\":", 1);
     assert_ne!(dup_at, canon);
     assert!(Record::parse(dup_at.as_bytes()).is_err());
+}
+
+/// An alert is raised and it clears. A record that says anything else is refused, by name, so it
+/// cannot pass for one of the two or vanish.
+#[test]
+fn a_removed_alert_event_is_refused_by_its_name() {
+    for (kind, extra) in [
+        ("acknowledged", serde_json::json!({"by": "actor-17"})),
+        (
+            "escalated",
+            serde_json::json!({"to": "actor-2", "after_s": 900}),
+        ),
+    ] {
+        let bytes = mutate("alert_raised", |v| {
+            v["event"] = extra.clone();
+            v["event"]["type"] = kind.into();
+        });
+        let why = Record::parse(&bytes).unwrap_err().to_string();
+        assert!(why.contains(kind), "{why}");
+    }
 }

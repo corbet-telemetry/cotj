@@ -311,8 +311,8 @@ pub struct RulesInForce {
     pub drift: Vec<Drift>,
 }
 
-/// What happened to an alert. There is deliberately no variant for a silence: a silence is not an
-/// acknowledgement.
+/// What happened to an alert: it was raised, or it cleared. Nobody acknowledges or escalates one,
+/// and there is deliberately no variant for a silence.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AlertEvent {
@@ -320,18 +320,6 @@ pub enum AlertEvent {
     Raised,
     /// The alert cleared.
     Cleared,
-    /// A named actor acknowledged it.
-    Acknowledged {
-        /// The acknowledging actor.
-        by: Ident,
-    },
-    /// It was escalated.
-    Escalated {
-        /// To whom.
-        to: Ident,
-        /// After how many seconds.
-        after_s: JsInt,
-    },
 }
 
 /// Kind `alert` (from n).

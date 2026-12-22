@@ -21,8 +21,6 @@ recs["verdict_v"] = {**common("verdict","v",1), "service":"infra.node@production
 recs["rules_in_force"] = {**common("rules_in_force","p",3), "generation":H("f"),"applied_to":"example-box","applied_at_ns":"1766102400100000000",
   "drift":[{"target":"hostone","applied_generation":H("9")}]}
 recs["alert_raised"] = {**common("alert","n",1), "alert_id":"a-100","event":{"type":"raised"}}
-recs["alert_acknowledged"] = {**common("alert","n",2), "alert_id":"a-100","event":{"type":"acknowledged","by":"actor-17"}}
-recs["alert_escalated"] = {**common("alert","n",3), "alert_id":"a-100","event":{"type":"escalated","to":"actor-2","after_s":900}}
 recs["level"] = {**common("level","q",5), "action":"grant","actor":"actor-17","level":2,"duration_s":3600,
   "sensitivity":"personal","grant_id":"g-5"}
 recs["decision"] = {**common("decision","decide",1), "actor":"actor-17","decided":"close after review","incident_id":"corbet.cot.decide@production#0","effect":"closes"}
