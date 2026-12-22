@@ -1759,3 +1759,44 @@ fn a_peer_that_never_reads_answers_does_not_park_the_worker_for_good() {
     drop(client);
     server.stop();
 }
+
+/// `record` with `from` in its bytes made `to`: the bytes of a record of another kind.
+fn renamed(record: &[u8], from: &str, to: &str) -> Vec<u8> {
+    let text = std::str::from_utf8(record).unwrap();
+    assert!(text.contains(from), "{text}");
+    text.replacen(from, to, 1).into_bytes()
+}
+
+#[test]
+fn a_journal_with_unknown_kinds_is_opened_appended_to_and_verified() {
+    let dir = scratch("unknown-kinds");
+    let old = [
+        alert(1),
+        renamed(&alert(2), "\"raised\"", "\"acknowledged\""),
+        renamed(&alert(3), "\"alert\"", "\"silenced\""),
+    ];
+    FsLog::open(&dir, &origin("test"))
+        .unwrap()
+        .append(&old)
+        .unwrap();
+    let mut intake = open(&dir, at(0));
+    // a new record of such a kind is refused; the numbers the old ones hold are taken
+    let answer = intake
+        .append(&[&old[1], &alert(3), &alert(4)], at(1))
+        .unwrap();
+    let outcomes = &answer.outcomes;
+    assert!(
+        matches!(outcomes[0], Outcome::Refused { .. }),
+        "{outcomes:?}"
+    );
+    assert!(
+        matches!(outcomes[1], Outcome::Conflict { .. }),
+        "{outcomes:?}"
+    );
+    appended(&outcomes[2]);
+    assert_eq!(intake.pending_gaps(), []);
+    let report = verified(&intake, &dir);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert_eq!(report.notes.len(), 1);
+    assert_eq!(report.notes[0].reason, Reason::UnknownKind);
+}

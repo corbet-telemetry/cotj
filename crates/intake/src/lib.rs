@@ -21,11 +21,11 @@
 //!
 //! Time is passed in ([`Moment`]), never read here, so the window is testable.
 
-use journal::Hash;
 use journal::record::{
     Body, Conflict, EvidenceLost, Gap, Hex32, Ident, JsInt, Nanos, Producer, Record, RecordError,
     Ref, Schema, SeqKey, Text,
 };
+use journal::{Hash, Stored};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
@@ -196,19 +196,21 @@ impl Intake {
             if failure.is_some() {
                 return;
             }
-            let record = match Record::parse(bytes) {
-                Ok(r) => r,
+            let entry = match Stored::parse(bytes) {
+                Ok(entry) => entry,
                 Err(source) => {
                     failure = Some(IntakeError::BadEntry { index, source });
                     return;
                 }
             };
-            let space = spaces
-                .entry((record.producer, record.service.as_str().to_string()))
-                .or_default();
-            let seq = record.producer_seq.get();
+            // an entry of an unknown kind holds its number like any other
+            let (producer, service, seq) = entry.number();
+            let space = spaces.entry((producer, service.to_string())).or_default();
             space.seen.insert(seq, (index, sha256(bytes)));
             space.max = space.max.max(seq);
+            let Stored::Record(record) = entry else {
+                return;
+            };
             match record.body {
                 Body::EvidenceLost(EvidenceLost { gap: Some(g), .. }) => {
                     spaces

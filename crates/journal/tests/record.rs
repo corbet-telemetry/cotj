@@ -5,7 +5,7 @@
 
 use journal::record::{
     Alert, AlertEvent, Body, Hex32, Ident, JsInt, LevelNo, MAX_JS_INT, Nanos, Producer, Record,
-    RecordError, Ref, Schema, Sensitivity, Text, Verdict, VerdictWord,
+    RecordError, Ref, Schema, Sensitivity, Stored, Text, Verdict, VerdictWord,
 };
 use journal::{Hash, MAX_RECORD_BYTES, Tree, leaf_hash, verify_inclusion};
 
@@ -769,5 +769,161 @@ fn a_removed_alert_event_is_refused_by_its_name() {
         });
         let why = Record::parse(&bytes).unwrap_err().to_string();
         assert!(why.contains(kind), "{why}");
+    }
+}
+
+/// The name and number [`Stored::parse`] reads from a record of an unknown kind.
+fn read_unknown(bytes: &[u8]) -> (String, Producer, String, u64) {
+    assert!(Record::parse(bytes).is_err(), "a new record of it is taken");
+    let entry = Stored::parse(bytes).unwrap();
+    let (producer, service, seq) = entry.number();
+    let Stored::Unknown { name, .. } = &entry else {
+        panic!("read as a record: {entry:?}")
+    };
+    (name.clone(), producer, service.to_owned(), seq)
+}
+
+#[test]
+fn a_stored_record_of_an_unknown_kind_gives_its_name_and_number() {
+    let retired = |event: serde_json::Value| mutate("alert_raised", |v| v["event"] = event.clone());
+    let entries = [
+        (
+            "alert.acknowledged",
+            retired(serde_json::json!({"type": "acknowledged", "by": "actor-17"})),
+        ),
+        (
+            "alert.escalated",
+            retired(serde_json::json!({"type": "escalated", "to": "actor-2", "after_s": 900})),
+        ),
+        // a newer writer's kind, with a content of its own
+        (
+            "silenced",
+            mutate("alert_raised", |v| {
+                v["kind"] = "silenced".into();
+                v["until"] = serde_json::json!({"deep": [1, 2]});
+            }),
+        ),
+    ];
+    for (name, bytes) in entries {
+        assert_eq!(
+            read_unknown(&bytes),
+            (
+                name.to_owned(),
+                Producer::N,
+                "corbet.cot.n@production".to_owned(),
+                1
+            )
+        );
+    }
+    let known = golden("verdict");
+    assert_eq!(
+        Stored::parse(&known).unwrap(),
+        Stored::Record(Record::parse(&known).unwrap())
+    );
+}
+
+#[test]
+fn a_stored_record_with_any_other_fault_stays_refused() {
+    type Fault = fn(&mut serde_json::Value);
+    let newer = |f: Fault| {
+        mutate("alert_raised", |v| {
+            v["kind"] = "silenced".into();
+            v["refs"] = serde_json::json!([{"store": "s", "hash": "a".repeat(64)}]);
+            f(v);
+        })
+    };
+    let retired = |f: Fault| {
+        mutate("alert_raised", |v| {
+            v["event"] = serde_json::json!({"type": "acknowledged", "by": "actor-17"});
+            f(v);
+        })
+    };
+    assert!(Stored::parse(&newer(|_| {})).is_ok() && Stored::parse(&retired(|_| {})).is_ok());
+    let faults: [(&str, Fault); 14] = [
+        ("number 0", |v| v["producer_seq"] = 0.into()),
+        ("number as text", |v| v["producer_seq"] = "1".into()),
+        ("another schema", |v| v["schema"] = "x/1.0".into()),
+        ("no service", |v| {
+            v.as_object_mut().unwrap().remove("service");
+        }),
+        ("a service with a space", |v| v["service"] = "a b".into()),
+        ("no producer", |v| {
+            v.as_object_mut().unwrap().remove("producer");
+        }),
+        ("an unknown producer", |v| v["producer"] = "z".into()),
+        ("a time as a number", |v| v["at_ns"] = 5.into()),
+        ("a time with a leading zero", |v| v["at_ns"] = "05".into()),
+        ("no recording time", |v| {
+            v.as_object_mut().unwrap().remove("recorded_at_ns");
+        }),
+        ("no refs", |v| {
+            v.as_object_mut().unwrap().remove("refs");
+        }),
+        ("a ref with a field of its own", |v| {
+            v["refs"] = serde_json::json!([{"store": "s", "hash": "a".repeat(64), "x": 1}]);
+        }),
+        ("a ref range backwards", |v| {
+            v["refs"] = serde_json::json!(
+                [{"store": "s", "hash": "a".repeat(64), "from_ns": "9", "to_ns": "8"}]
+            );
+        }),
+        ("too large", |v| {
+            v["pad"] = "x".repeat(MAX_RECORD_BYTES).into()
+        }),
+    ];
+    for (what, fault) in faults {
+        // an alert is strict about its own fields, so the padding is refused there too
+        for (of, bytes) in [("a newer kind", newer(fault)), ("an alert", retired(fault))] {
+            assert!(Stored::parse(&bytes).is_err(), "{of}, {what}");
+        }
+    }
+
+    let others: [(&str, &str, Fault); 8] = [
+        ("an alert with no event type", "alert_raised", |v| {
+            v["event"] = serde_json::json!({})
+        }),
+        ("an unknown event from r", "alert_raised", |v| {
+            v["event"]["type"] = "snoozed".into();
+            v["producer"] = "r".into();
+        }),
+        ("an unknown event, no alert id", "alert_raised", |v| {
+            v["event"]["type"] = "snoozed".into();
+            v.as_object_mut().unwrap().remove("alert_id");
+        }),
+        ("an unknown event, a field too many", "alert_raised", |v| {
+            v["event"]["type"] = "snoozed".into();
+            v["extra"] = 1.into();
+        }),
+        ("a known kind with a field gone", "verdict", |v| {
+            v.as_object_mut().unwrap().remove("to");
+        }),
+        // names are words of bounded length, without control characters
+        ("a kind that is no word", "alert_raised", |v| {
+            v["kind"] = "No Kind".into()
+        }),
+        ("a kind too long", "alert_raised", |v| {
+            v["kind"] = "k".repeat(65).into()
+        }),
+        ("an event with a line break", "alert_raised", |v| {
+            v["event"]["type"] = "a\nb".into()
+        }),
+    ];
+    for (what, golden_name, fault) in others {
+        assert!(
+            Stored::parse(&mutate(golden_name, fault)).is_err(),
+            "{what}"
+        );
+    }
+
+    // not the canonical bytes: a space, keys out of order, a key twice
+    let good = String::from_utf8(newer(|_| {})).unwrap();
+    let id = "\"alert_id\":\"a-100\",";
+    let rest = good.replacen(id, "", 1);
+    for bytes in [
+        format!("{good} "),
+        format!("{},{}}}", &rest[..rest.len() - 1], id.trim_end_matches(',')),
+        good.replacen(id, &format!("{id}{id}"), 1),
+    ] {
+        assert!(Stored::parse(bytes.as_bytes()).is_err(), "{bytes}");
     }
 }

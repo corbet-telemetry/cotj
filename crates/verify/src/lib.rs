@@ -14,7 +14,7 @@ pub mod cli;
 use journal::note::{Checkpoint, NoteError, Verifier};
 use journal::record::{Body, Nanos, Producer};
 use journal::tile::{self, Kind, TILE_WIDTH, TileId};
-use journal::{Frontier, Hash, Record, leaf_hash};
+use journal::{Frontier, Hash, Stored, leaf_hash};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
@@ -248,15 +248,18 @@ pub enum Reason {
     /// A producer's sequence number appears more than once.
     ProducerSeqRepeat,
     /// A crash inside one signing left exactly one per-size checkpoint ahead of `checkpoint`
-    /// (the newest, a valid extension of everything before it). The one reason that is a note
+    /// (the newest, a valid extension of everything before it). A note
     /// ([`Report::notes`]) and not an inconsistency: the log is consistent and the next signing
     /// completes the pair.
     SigningIncomplete,
+    /// Entries of a kind this program does not know. A note: they are held to the tree and to
+    /// their sequence like every other, and what they say is not read.
+    UnknownKind,
 }
 
 impl Reason {
     /// Every reason, in the order of the enum.
-    pub const ALL: [Reason; 24] = [
+    pub const ALL: [Reason; 25] = [
         Reason::CheckpointMissing,
         Reason::CheckpointMalformed,
         Reason::CheckpointSignature,
@@ -281,6 +284,7 @@ impl Reason {
         Reason::ProducerSeqGap,
         Reason::ProducerSeqRepeat,
         Reason::SigningIncomplete,
+        Reason::UnknownKind,
     ];
 
     /// The stable spelling.
@@ -310,6 +314,7 @@ impl Reason {
             Reason::ProducerSeqGap => "producer_seq_gap",
             Reason::ProducerSeqRepeat => "producer_seq_repeat",
             Reason::SigningIncomplete => "signing_incomplete",
+            Reason::UnknownKind => "unknown_kind",
         }
     }
 }
@@ -439,8 +444,8 @@ pub struct Report {
     pub recorded_gaps: Vec<String>,
     /// Conflicts the writer recorded (a second record for one sequence number).
     pub conflicts: Vec<String>,
-    /// Things worth saying that leave the log consistent (only
-    /// [`Reason::SigningIncomplete`] today).
+    /// Things worth saying that leave the log consistent: [`Reason::SigningIncomplete`] and
+    /// [`Reason::UnknownKind`].
     pub notes: Vec<Finding>,
     /// Tiles and bundles beyond the highest signed size in a staged source (an upload cut short
     /// before its checkpoint). Listed, not findings; the next upload writes them again.
@@ -1216,19 +1221,14 @@ impl Run<'_> {
                     continue;
                 };
                 for (j, entry) in list.iter().enumerate() {
-                    let Ok(rec) = Record::parse(entry) else {
+                    let Ok(rec) = Stored::parse(entry) else {
                         continue;
                     };
-                    let space = (
-                        producer_name(rec.producer),
-                        rec.service.as_str().to_string(),
-                    );
-                    if wanted
-                        .get(&space)
-                        .is_some_and(|ns| ns.contains(&rec.producer_seq.get()))
-                    {
+                    let (producer, service, number) = rec.number();
+                    let space = (producer_name(producer), service.to_string());
+                    if wanted.get(&space).is_some_and(|ns| ns.contains(&number)) {
                         let at = (id.index * TILE_WIDTH) as usize + j;
-                        let key = (space.clone(), rec.producer_seq.get());
+                        let key = (space.clone(), number);
                         let previous = last_seen.insert(key.clone(), at);
                         for event in &mut seq.events {
                             if let SeqEvent::Repeat {
@@ -1240,7 +1240,7 @@ impl Run<'_> {
                                 && first.is_none()
                                 && *second == at
                                 && s2 == &space
-                                && *n2 == rec.producer_seq.get()
+                                && *n2 == number
                             {
                                 *first = previous;
                             }
@@ -1248,6 +1248,18 @@ impl Run<'_> {
                     }
                 }
             }
+        }
+        if !seq.unknown.is_empty() {
+            let total: u64 = seq.unknown.values().sum();
+            let names: Vec<String> = seq
+                .unknown
+                .iter()
+                .map(|(n, c)| format!("{n} {c}"))
+                .collect();
+            self.report.notes.push(Finding {
+                reason: Reason::UnknownKind,
+                detail: format!("{total} entries of unknown kind: {}", names.join(", ")),
+            });
         }
         for event in &seq.events {
             match event {
@@ -1455,12 +1467,18 @@ struct SeqPass {
     recorded_gaps: Vec<String>,
     /// `conflict` lines, in entry order.
     conflicts: Vec<String>,
+    /// Entries of an unknown kind, counted by name: at most [`MAX_UNKNOWN_NAMES`] of them, and
+    /// under "other names" whatever has none of those.
+    unknown: BTreeMap<String, u64>,
 }
+
+/// How many names of unknown kinds a report spells out.
+const MAX_UNKNOWN_NAMES: usize = 16;
 
 impl SeqPass {
     /// Observe one entry (leaf index `i`) for the sequence checks.
     fn observe(&mut self, i: u64, entry: &[u8]) {
-        let rec = match Record::parse(entry) {
+        let rec = match Stored::parse(entry) {
             Ok(r) => r,
             Err(err) => {
                 self.events.push(SeqEvent::Invalid(Finding {
@@ -1470,8 +1488,18 @@ impl SeqPass {
                 return;
             }
         };
-        match &rec.body {
-            Body::EvidenceLost(l) => {
+        let body = match &rec {
+            Stored::Record(r) => Some(&r.body),
+            Stored::Unknown { name, .. } => {
+                let spelled =
+                    self.unknown.len() < MAX_UNKNOWN_NAMES || self.unknown.contains_key(name);
+                let name = if spelled { name } else { "other names" };
+                *self.unknown.entry(name.to_owned()).or_default() += 1;
+                None
+            }
+        };
+        match body {
+            Some(Body::EvidenceLost(l)) => {
                 if let Some(g) = &l.gap {
                     let space = (producer_name(g.producer), g.service.as_str().to_string());
                     let (from, to) = (g.from_seq.get(), g.to_seq.get());
@@ -1482,7 +1510,7 @@ impl SeqPass {
                     self.declared.entry(space).or_default().push((from, to));
                 }
             }
-            Body::Conflict(c) => {
+            Some(Body::Conflict(c)) => {
                 self.conflicts.push(format!(
                     "entry {i}: producer {} service {:?} sequence {}: original {} conflicting {}",
                     producer_name(c.subject.producer),
@@ -1494,11 +1522,8 @@ impl SeqPass {
             }
             _ => {}
         }
-        let space = (
-            producer_name(rec.producer),
-            rec.service.as_str().to_string(),
-        );
-        let seq = rec.producer_seq.get();
+        let (producer, service, seq) = rec.number();
+        let space = (producer_name(producer), service.to_string());
         let ranges = self.present.entry(space.clone()).or_default();
         // Locate the range that could contain or neighbour `seq`.
         let neighbour = ranges.range(..=seq).next_back().map(|(&a, &b)| (a, b));
@@ -1706,7 +1731,7 @@ mod tests {
     /// the bridged range is still a repeat.
     #[test]
     fn bridging_observations_coalesce_into_one_range() {
-        use journal::record::{Body, Hex32, Producer, Schema, Text, Verdict, VerdictWord};
+        use journal::record::{Body, Hex32, Producer, Record, Schema, Text, Verdict, VerdictWord};
         use journal::record::{Ident, JsInt, Nanos};
         fn verdict_bytes(seq: u64) -> Vec<u8> {
             Record {

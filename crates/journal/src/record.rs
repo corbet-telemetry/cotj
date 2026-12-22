@@ -690,3 +690,103 @@ impl Record {
         Ok(leaf_hash(&self.canonical_bytes()?))
     }
 }
+
+/// One entry of a stored log: a record, or one of a kind this program does not know (a newer
+/// writer's, or a retired one). A reader of a log takes it as it stands; a new record is taken
+/// by [`Record::parse`], which refuses it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Stored {
+    /// A record this program knows.
+    Record(Record),
+    /// One it does not: of it only the common fields are read.
+    Unknown {
+        /// The word in `kind`, or `alert.` and the word in `event.type`: a word is 1 to 64 of
+        /// `a-z`, `0-9` and `_`.
+        name: String,
+        /// As in [`Record`].
+        producer: Producer,
+        /// As in [`Record`].
+        producer_seq: JsInt,
+        /// As in [`Record`].
+        service: Ident,
+    },
+}
+
+/// The name of the kind of `v`, when it is a word this program has no kind for.
+fn unknown_name(v: &serde_json::Value) -> Option<String> {
+    // the types themselves say which words they have
+    fn new_to<T: serde::de::DeserializeOwned>(tag: &str, word: &str) -> bool {
+        serde_json::from_value::<T>(serde_json::json!({ tag: word }))
+            .is_err_and(|e| e.to_string().starts_with("unknown variant"))
+    }
+    let word = |v: &serde_json::Value| {
+        let plain = |b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_');
+        let short = v.as_str().filter(|w| (1..=64).contains(&w.len()));
+        short.filter(|w| w.bytes().all(plain)).map(str::to_owned)
+    };
+    let kind = word(&v["kind"])?;
+    if kind == "alert" {
+        let event = word(&v["event"]["type"])?;
+        new_to::<AlertEvent>("type", &event).then(|| format!("alert.{event}"))
+    } else {
+        new_to::<Body>("kind", &kind).then_some(kind)
+    }
+}
+
+impl Stored {
+    /// Parse one entry of a log. All that [`Record::parse`] refuses stays refused, except a
+    /// record of an unknown kind whose size, canonical form and common fields are right.
+    pub fn parse(bytes: &[u8]) -> Result<Stored, RecordError> {
+        let why = match Record::parse(bytes) {
+            Ok(record) => return Ok(Stored::Record(record)),
+            Err(why) => why,
+        };
+        let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+            return Err(why);
+        };
+        let Some(name) = unknown_name(&v).filter(|_| bytes.len() <= MAX_RECORD_BYTES) else {
+            return Err(why);
+        };
+        if serde_json_canonicalizer::to_vec(&v)? != bytes {
+            return Err(RecordError::NotCanonical);
+        }
+        let producer = Producer::deserialize(&v["producer"])?;
+        // What is left is held to the rules of a record: an alert with a known event in the
+        // other's place, any other kind's common fields in a record of the writer's.
+        if v["kind"] == "alert" {
+            v["event"] = serde_json::json!({"type": "raised"});
+        } else {
+            v = serde_json::json!({
+                "schema": v["schema"], "producer": "writer", "producer_seq": v["producer_seq"],
+                "service": v["service"], "at_ns": v["at_ns"],
+                "recorded_at_ns": v["recorded_at_ns"], "refs": v["refs"],
+                "kind": "observed_elsewhere", "source": "x", "observation_hash": "0".repeat(64),
+            });
+        }
+        let checked = Record::deserialize(&v)?;
+        checked.validate()?;
+        if serde_json::to_value(&checked)? != v {
+            return Err(RecordError::Invalid("a field is not as it is written"));
+        }
+        Ok(Stored::Unknown {
+            name,
+            producer,
+            producer_seq: checked.producer_seq,
+            service: checked.service,
+        })
+    }
+
+    /// Whose number the entry is: producer, service and sequence number.
+    pub fn number(&self) -> (Producer, &str, u64) {
+        let (producer, service, seq) = match self {
+            Stored::Record(r) => (r.producer, &r.service, r.producer_seq),
+            Stored::Unknown {
+                producer,
+                service,
+                producer_seq,
+                ..
+            } => (*producer, service, *producer_seq),
+        };
+        (producer, service.as_str(), seq.get())
+    }
+}

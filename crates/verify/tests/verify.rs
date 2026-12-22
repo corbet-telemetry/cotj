@@ -9,6 +9,7 @@ use journal::record::{
     Alert, AlertEvent, Body, Conflict, EvidenceLost, Gap, Hex32, Ident, JsInt, Nanos, Producer,
     Record, Ref, Schema, SeqKey, Text, Verdict, VerdictWord,
 };
+use journal::tile::{Kind, TileId};
 use journal::{Hash, Tree};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -864,6 +865,7 @@ fn reason_spellings_are_a_stable_interface() {
             "producer_seq_gap",
             "producer_seq_repeat",
             "signing_incomplete",
+            "unknown_kind",
         ]
     );
     assert_eq!(RolledBack.to_string(), "rolled_back");
@@ -1767,4 +1769,140 @@ fn a_sequence_repeated_three_times_names_the_previous_entry_each_time() {
         r.findings[1].detail,
         "producer r service \"svc.a\": sequence 2 at entries 2 and 3"
     );
+}
+
+/// `record` with `from` in its bytes made `to`: the bytes of a record of another kind.
+fn renamed(record: &[u8], from: &str, to: &str) -> Vec<u8> {
+    let text = std::str::from_utf8(record).unwrap();
+    assert!(text.contains(from), "{text}");
+    text.replacen(from, to, 1).into_bytes()
+}
+
+/// An alert of `n` with an event, or a kind, that no program knows.
+fn acknowledged(seq: u64) -> Vec<u8> {
+    renamed(&alert(seq), "\"raised\"", "\"acknowledged\"")
+}
+
+fn of_kind(kind: &str, seq: u64) -> Vec<u8> {
+    renamed(&alert(seq), "\"alert\"", &format!("\"{kind}\""))
+}
+
+fn checked(dir: &Path) -> verify::Report {
+    verify(
+        &DirSource(dir.to_path_buf()),
+        &config(&golden_signer(), true),
+    )
+    .unwrap()
+}
+
+fn notes(report: &verify::Report) -> Vec<(Reason, &str)> {
+    report
+        .notes
+        .iter()
+        .map(|n| (n.reason, n.detail.as_str()))
+        .collect()
+}
+
+#[test]
+fn entries_of_unknown_kinds_are_counted_and_the_log_stays_consistent() {
+    let dir = record_log(
+        "unknown-good",
+        &[
+            verdict("svc.a", 1),
+            alert(1),
+            acknowledged(2),
+            of_kind("silenced", 3),
+            acknowledged(4),
+            alert(5),
+        ],
+    );
+    let report = checked(&dir);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert_eq!(report.exit_code(), 0);
+    assert_eq!(
+        notes(&report),
+        [(
+            UnknownKind,
+            "3 entries of unknown kind: alert.acknowledged 2, silenced 1"
+        )]
+    );
+}
+
+#[test]
+fn the_names_in_the_note_are_bounded_in_number() {
+    let entries: Vec<Vec<u8>> = (1..=20)
+        .map(|n| of_kind(&format!("new_{n:02}"), n))
+        .collect();
+    let report = checked(&record_log("unknown-many", &entries));
+    let detail = &report.notes[0].detail;
+    assert!(
+        detail.starts_with("20 entries of unknown kind: "),
+        "{detail}"
+    );
+    assert!(
+        detail.contains("new_16 1") && !detail.contains("new_17"),
+        "{detail}"
+    );
+    assert!(detail.contains("other names 4"), "{detail}");
+}
+
+#[test]
+fn an_unknown_entry_keeps_its_place_in_the_sequence() {
+    let gap = checked(&record_log(
+        "unknown-gap",
+        &[alert(1), acknowledged(2), alert(4)],
+    ));
+    assert_eq!(gap.reasons(), [ProducerSeqGap], "{:?}", gap.findings);
+    let repeat = checked(&record_log(
+        "unknown-repeat",
+        &[alert(1), acknowledged(2), alert(2)],
+    ));
+    assert_eq!(
+        repeat.reasons(),
+        [ProducerSeqRepeat],
+        "{:?}",
+        repeat.findings
+    );
+    assert!(
+        repeat.findings[0].detail.ends_with("at entries 1 and 2"),
+        "{:?}",
+        repeat.findings
+    );
+}
+
+#[test]
+fn a_changed_unknown_entry_is_found() {
+    let dir = record_log(
+        "unknown-changed",
+        &[alert(1), of_kind("silenced", 2), alert(3)],
+    );
+    let id = |kind, width| TileId {
+        kind,
+        index: 0,
+        width,
+    };
+    let bundle = dir.join(id(Kind::Entries, 3).path());
+    let hashes = dir.join(id(Kind::Hashes(0), 3).path());
+    let good = (fs::read(&bundle).unwrap(), fs::read(&hashes).unwrap());
+
+    // one byte of the unknown entry, the length kept
+    let changed = renamed(&of_kind("silenced", 2), "silenced", "silencee");
+    let at = |bytes: &[u8], part: &[u8]| bytes.windows(part.len()).position(|w| w == part);
+    let start = at(&good.0, &of_kind("silenced", 2)).unwrap();
+    let mut new_bundle = good.0.clone();
+    new_bundle[start..start + changed.len()].copy_from_slice(&changed);
+    fs::write(&bundle, &new_bundle).unwrap();
+    assert!(checked(&dir).reasons().contains(&EntryHashMismatch));
+
+    // and its leaf hash with it: the signed root no longer fits
+    let mut new_hashes = good.1.clone();
+    new_hashes[32..64].copy_from_slice(&journal::leaf_hash(&changed).0);
+    fs::write(&hashes, &new_hashes).unwrap();
+    let report = checked(&dir);
+    assert!(
+        report.reasons().contains(&RootMismatch),
+        "{:?}",
+        report.findings
+    );
+    assert_eq!(report.exit_code(), 1);
 }
