@@ -36,11 +36,17 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
+include!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../testsupport/folders.rs"
+));
+
 /// A short temp dir for the socket (its path must fit `sun_path`).
 fn sock_scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("cotjt-{}-{name}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
+    gone_with_the_test(&dir);
     dir
 }
 

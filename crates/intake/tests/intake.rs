@@ -38,12 +38,18 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
+include!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../testsupport/folders.rs"
+));
+
 /// Like [`scratch`], but under a short directory in the system temp dir. A Unix socket path is
 /// limited to about 108 bytes, so a socket must never sit under a long `CARGO_TARGET_TMPDIR`.
 fn sock_scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("cotjt-{}-{name}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
+    gone_with_the_test(&dir);
     dir
 }
 

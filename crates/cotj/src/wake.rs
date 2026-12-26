@@ -160,6 +160,11 @@ mod tests {
     /// fails with "Text file busy".
     const PROGRAM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/wake-mode");
 
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../testsupport/folders.rs"
+    ));
+
     /// A wake program behaving per `mode`, and its path (`command:`-less, exactly as
     /// `run_wake_program` spawns it).
     fn program_in_mode(name: &str, mode: &str) -> String {
@@ -167,6 +172,7 @@ mod tests {
             std::env::temp_dir().join(format!("cotj-wake-unit-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        gone_with_the_test(&dir);
         std::fs::write(dir.join("mode"), mode).unwrap();
         let link = dir.join("wake");
         std::os::unix::fs::symlink(PROGRAM, &link).unwrap();

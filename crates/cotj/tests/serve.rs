@@ -40,10 +40,16 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
+include!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../testsupport/folders.rs"
+));
+
 fn sock_scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("cotjs-{}-{name}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
+    gone_with_the_test(&dir);
     dir
 }
 
@@ -1949,4 +1955,17 @@ fn serve_without_verify_wake_prints_no_wake_lines() {
         "no wake line without the flag: {lines:?}"
     );
     assert_no_secrets(&lines);
+}
+
+#[test]
+fn a_test_folder_goes_also_when_the_test_fails() {
+    let (made, folder) = std::sync::mpsc::channel();
+    let failed = std::thread::spawn(move || {
+        made.send(sock_scratch("guard")).unwrap();
+        panic!("a failed assertion");
+    })
+    .join();
+    let folder = folder.recv().unwrap();
+    assert!(failed.is_err());
+    assert!(!folder.exists(), "{folder:?}");
 }

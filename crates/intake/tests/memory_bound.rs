@@ -26,11 +26,17 @@ use std::path::PathBuf;
 use std::time::Duration;
 use store::FsLog;
 
+include!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../testsupport/folders.rs"
+));
+
 /// A Unix socket path is limited to about 108 bytes, so the scratch directory is short.
 fn sock_scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("cotjt-{}-{name}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
+    gone_with_the_test(&dir);
     dir
 }
 

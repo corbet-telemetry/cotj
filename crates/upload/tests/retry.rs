@@ -478,6 +478,11 @@ fn verifier() -> journal::note::Verifier {
     journal::note::Verifier::from_vkey(&signer().vkey()).unwrap()
 }
 
+include!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../testsupport/folders.rs"
+));
+
 fn tiny_signed_log(name: &str) -> std::path::PathBuf {
     use journal::record::{
         Body, Hex32, Ident, JsInt, Nanos, Producer, Record, Schema, Text, Verdict, VerdictWord,
@@ -485,6 +490,7 @@ fn tiny_signed_log(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("cotjt{}-retry-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    gone_with_the_test(&dir);
     let mut log = store::FsLog::open(&dir, &origin()).unwrap();
     let batch: Vec<Vec<u8>> = (1..=3u64)
         .map(|seq| {

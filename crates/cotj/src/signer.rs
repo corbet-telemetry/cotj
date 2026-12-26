@@ -177,12 +177,18 @@ mod tests {
     /// meanwhile holds the write handle and the execution fails with "Text file busy".
     const PROGRAM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/answer-printer");
 
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../testsupport/folders.rs"
+    ));
+
     /// A signer program that answers exactly `answer` and exits 0, and the directory it lives in.
     fn answering(name: &str, answer: &[u8]) -> String {
         let dir =
             std::env::temp_dir().join(format!("cotj-signer-unit-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        gone_with_the_test(&dir);
         std::fs::write(dir.join("answer"), answer).unwrap();
         let link = dir.join("signer");
         std::os::unix::fs::symlink(PROGRAM, &link).unwrap();

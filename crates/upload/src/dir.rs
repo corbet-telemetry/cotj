@@ -160,10 +160,16 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
 
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../testsupport/folders.rs"
+    ));
+
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("cotdir-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
+        gone_with_the_test(&dir);
         dir
     }
 
