@@ -1208,6 +1208,52 @@ fn kill_after_checkpoint_before_upload_restart_uploads() {
 }
 
 #[test]
+fn a_restart_finishes_a_publish_cut_between_its_two_files() {
+    // Point: killed after `checkpoints/1` was written and before `checkpoint` was. The size
+    // counts as signed, so nothing would sign it again: the restart must finish the publish,
+    // or the store never gets it.
+    let base = scratch("cut-publish");
+    let store_dir = base.join("store");
+    let (mut srv, socket, log_dir) = serve_with_store_down(&base, &store_dir);
+    let ans = append_once(&socket, &[verdict("svc.a", 1, "first")]);
+    assert_eq!(ans["tree_size"], 1);
+    wait_signed_size(&log_dir, 1);
+    assert!(log_dir.join("checkpoint").exists());
+    srv.wait_line("upload_error", Duration::from_secs(20));
+    srv.kill("-KILL");
+    let _ = srv.finish();
+    // Nothing reached the store: it is still the file.
+    assert!(store_dir.is_file(), "the store was supposed to be down");
+
+    std::fs::remove_file(log_dir.join("checkpoint")).unwrap();
+    bring_store_back(&store_dir);
+    let mut args2 = serve_args(
+        &base,
+        &format!("fixture:{}", base.join("seed").display()),
+        &["--allow-fixture-signer"],
+        Some(&store_dir),
+    );
+    let pos = args2.iter().position(|a| a == "--socket").unwrap();
+    args2[pos + 1] = sock_scratch("cut-publish-restart")
+        .join("s")
+        .to_string_lossy()
+        .into_owned();
+    let mut srv2 = spawn_serve(&args2, &[]);
+    srv2.wait_for_socket();
+    // No record is appended: only the restart's own pass can fill the store.
+    let _note = wait_checkpoint(&store_dir);
+    assert_store_holds(&store_dir, 1);
+    srv2.kill("-TERM");
+    let (lines, code) = srv2.finish();
+    assert_eq!(code, 0);
+    assert!(
+        !lines.iter().any(|l| l.contains("upload_error")),
+        "{lines:?}"
+    );
+    assert_no_secrets(&lines);
+}
+
+#[test]
 fn store_comes_back_while_the_same_process_runs_and_it_fills_without_a_new_record() {
     // Point: the same outage, but the process is not killed. Expected: the pending upload is
     // retried on a later interval and the store fills although no record arrives; the

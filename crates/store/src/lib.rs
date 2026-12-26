@@ -771,6 +771,46 @@ impl FsLog {
         Ok(())
     }
 
+    /// Finish a publish that stopped between its two files: `checkpoints/<size>` is written
+    /// first, so a crash or a failed write there leaves `checkpoint` missing or one publish
+    /// behind, and nothing would write it again (the size counts as signed). `checkpoint` is
+    /// then copied from the newest `checkpoints/<size>`; `true` if it was.
+    ///
+    /// Only a `checkpoint` that is missing, or is exactly an older signed one, is replaced. Any
+    /// other content stays: the upload and the verifier report it.
+    pub fn restore_current_checkpoint(&self) -> Result<bool, StoreError> {
+        if self.read_only() {
+            return Err(StoreError::ReadOnly);
+        }
+        let newest = self.newest_signed_size()?;
+        if newest == 0 {
+            return Ok(false);
+        }
+        let per_size = |size: u64| self.dir.join("checkpoints").join(size.to_string());
+        let current = self.dir.join("checkpoint");
+        match fs::read(&current) {
+            Ok(bytes) => {
+                let older = std::str::from_utf8(&bytes)
+                    .ok()
+                    .and_then(|t| t.lines().nth(1))
+                    .and_then(|l| l.parse::<u64>().ok())
+                    .filter(|size| *size < newest);
+                let Some(older) = older else { return Ok(false) };
+                match fs::read(per_size(older)) {
+                    Ok(signed) if signed == bytes => {}
+                    Ok(_) => return Ok(false),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+                    Err(e) => return Err(io_err(&per_size(older))(e)),
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_err(&current)(e)),
+        }
+        let note = fs::read(per_size(newest)).map_err(io_err(&per_size(newest)))?;
+        write_durable(&current, &note, self.armed(Target::CurrentCheckpoint))?;
+        Ok(true)
+    }
+
     /// Publish a checkpoint note signed elsewhere (the `command:` signer seam of
     /// `cotj serve`): the note's size and root must be a prefix of the durable head's
     /// tree, checked here from the stored tiles' tree, and its origin must be this log's.

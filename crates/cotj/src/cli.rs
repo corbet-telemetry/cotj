@@ -751,6 +751,7 @@ fn run_serve_inner(
     let mut upload_pending = store.is_some();
     // The reason of the upload failure last reported (None = the last pass was fine).
     let mut upload_failure: Option<String> = None;
+    let mut restore_failure: Option<String> = None;
     // One continuous signing outage at most, so `serve` records one
     // `evidence_lost` record per outage (see `SigningGapTracker`).
     let mut signing_gap = SigningGapTracker::default();
@@ -761,6 +762,27 @@ fn run_serve_inner(
     // hung signer, or a store that is down, cannot stop acknowledgements.
     macro_rules! cycle {
         () => {{
+            // A publish that a crash or a full disk cut in two is finished first: the upload
+            // and `verify` read `checkpoint`.
+            let restored = lock(&shared).log().restore_current_checkpoint();
+            match restored {
+                Ok(restored) => {
+                    restore_failure = None;
+                    if restored {
+                        upload_pending = store.is_some();
+                        let _ = writeln!(out, "checkpoint_restored");
+                        let _ = out.flush();
+                    }
+                }
+                Err(e) => {
+                    let e = e.to_string();
+                    if restore_failure.as_ref() != Some(&e) {
+                        let _ = writeln!(out, "checkpoint_restore_error\t{e}");
+                        let _ = out.flush();
+                        restore_failure = Some(e);
+                    }
+                }
+            }
             let snapshot = {
                 let g = lock(&shared);
                 (
