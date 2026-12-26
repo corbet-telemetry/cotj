@@ -442,12 +442,17 @@ fn wait_signed_size(log_dir: &Path, want: u64) {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let cp = log_dir.join("checkpoints").join(want.to_string());
-        if cp.exists() {
+        // Both files of a publish: `checkpoint` is written after `checkpoints/<size>`, and
+        // callers read it right after this.
+        let current = std::fs::read_to_string(log_dir.join("checkpoint"))
+            .ok()
+            .and_then(|t| t.lines().nth(1).and_then(|l| l.parse::<u64>().ok()));
+        if cp.exists() && current.is_some_and(|size| size >= want) {
             return;
         }
         assert!(
             Instant::now() < deadline,
-            "checkpoints/{want} never appeared"
+            "checkpoints/{want} and checkpoint never appeared"
         );
         std::thread::sleep(Duration::from_millis(25));
     }
