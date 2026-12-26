@@ -11,7 +11,6 @@
 use journal::record::Producer;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 
 /// The credentials of the process on the other end of a Unix socket, as the kernel
@@ -26,44 +25,19 @@ pub struct PeerCred {
     pub gid: u32,
 }
 
-/// Read `stream`'s peer credentials.
+/// Read `stream`'s peer credentials (`SO_PEERCRED`).
 ///
-/// On Linux this is one `getsockopt(SOL_SOCKET, SO_PEERCRED)` call into a
-/// `libc::ucred`; both a non-zero return and a short read are errors. On every other
-/// platform it is [`io::ErrorKind::Unsupported`], so a [`PeerPolicy::ByGid`] server
+/// On every other platform than Linux it is [`io::ErrorKind::Unsupported`], so a [`PeerPolicy::ByGid`] server
 /// refuses every peer there rather than serving unauthenticated.
 pub fn peer_cred(stream: &UnixStream) -> io::Result<PeerCred> {
     #[cfg(target_os = "linux")]
     {
-        // SAFETY: `cred` is a valid, zeroed `ucred`; `len` starts at its size and the
-        // kernel writes at most that much. This is the ONLY `unsafe` in this crate
-        // (see the crate manifest's lint comment).
-        #[allow(unsafe_code)]
-        unsafe {
-            let mut cred: libc::ucred = std::mem::zeroed();
-            let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-            let rc = libc::getsockopt(
-                stream.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_PEERCRED,
-                &mut cred as *mut libc::ucred as *mut libc::c_void,
-                &mut len,
-            );
-            if rc != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if len as usize != std::mem::size_of::<libc::ucred>() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "short SO_PEERCRED reply",
-                ));
-            }
-            Ok(PeerCred {
-                pid: cred.pid,
-                uid: cred.uid,
-                gid: cred.gid,
-            })
-        }
+        let cred = rustix::net::sockopt::socket_peercred(stream)?;
+        Ok(PeerCred {
+            pid: cred.pid.as_raw_nonzero().get(),
+            uid: cred.uid.as_raw(),
+            gid: cred.gid.as_raw(),
+        })
     }
     #[cfg(not(target_os = "linux"))]
     {

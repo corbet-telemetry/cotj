@@ -29,11 +29,12 @@ use intake::{Config as IntakeConfig, Intake, Moment};
 use journal::note::{Checkpoint, Verifier};
 use journal::record::Ident;
 use journal::record::Producer;
+use signal_hook::consts::{SIGINT, SIGTERM};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use store::FsLog;
 use upload::{DirStore, ObjectStore, S3Config, S3Store, UploadError, Uploaded, Uploader};
@@ -255,45 +256,13 @@ fn sign_snapshot(
     Ok(note)
 }
 
-/// SIGTERM/SIGINT flag. `unsafe` is confined to this one handler install; the handler
-/// itself only sets an atomic (async-signal-safe).
-static TERMINATE: OnceLock<Arc<AtomicBool>> = OnceLock::new();
-
-fn terminate_flag() -> Arc<AtomicBool> {
-    TERMINATE
-        .get_or_init(|| Arc::new(AtomicBool::new(false)))
-        .clone()
-}
-
-/// Install the SIGTERM/SIGINT handlers that set `flag`. Returns false if a previous
-/// install already owns the handlers (a second `run_serve` in one process).
-fn install_signal_handlers(flag: &Arc<AtomicBool>) -> bool {
-    // A handler address must be a plain function pointer; the flag it sets is the static.
-    static SET: std::sync::Once = std::sync::Once::new();
-    let mut first = false;
-    SET.call_once(|| {
-        first = true;
-        extern "C" fn on_signal(_sig: i32) {
-            if let Some(f) = TERMINATE.get() {
-                f.store(true, Ordering::SeqCst);
-            }
-        }
-        // SAFETY: `signal` with a plain extern fn pointer; the handler touches only the
-        // static atomic. This is the sole unsafe in the crate.
-        #[allow(unsafe_code)]
-        unsafe {
-            libc::signal(
-                libc::SIGTERM,
-                on_signal as *const () as usize as libc::sighandler_t,
-            );
-            libc::signal(
-                libc::SIGINT,
-                on_signal as *const () as usize as libc::sighandler_t,
-            );
-        }
-    });
-    let _ = flag;
-    first
+/// The flag SIGTERM and SIGINT set; the serve loop ends when it is true.
+fn terminate_flag() -> std::io::Result<Arc<AtomicBool>> {
+    let flag = Arc::new(AtomicBool::new(false));
+    for signal in [SIGTERM, SIGINT] {
+        signal_hook::flag::register(signal, flag.clone())?;
+    }
+    Ok(flag)
 }
 
 /// Parsed `serve` arguments.
@@ -757,8 +726,13 @@ fn run_serve_inner(
         let _ = out.flush();
     }
 
-    let terminate = terminate_flag();
-    install_signal_handlers(&terminate);
+    let terminate = match terminate_flag() {
+        Ok(flag) => flag,
+        Err(e) => {
+            let _ = writeln!(err, "cotj serve: cannot take the signals: {e}");
+            return fail_after_start(server, shared, 2);
+        }
+    };
 
     // Sign/upload loop state.
     let mut state = if signer.is_none() {

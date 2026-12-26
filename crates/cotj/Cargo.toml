@@ -5,24 +5,15 @@ edition.workspace = true
 version.workspace = true
 publish.workspace = true
 
-# Manual copy of the workspace lints, with the one exception to `unsafe_code = forbid`:
-# installing the SIGTERM/SIGINT handler in `cli` is a libc call and there is no safe
-# wrapper in the locked dependencies (`rustix` is not locked; `libc` is, 0.2.192). The
-# handler body itself only stores to an atomic. Everywhere else `unsafe` stays forbidden
-# by keeping it at `warn` crate-wide and using none.
-[lints.rust]
-unsafe_code = "warn"
-missing_docs = "warn"
-
-[lints.clippy]
-unwrap_used = "deny"
+[lints]
+workspace = true
 
 # `verify` is the verifier library behind `cotj verify`; `journal`/`store`/`intake`/
 # `upload` are the libraries `serve` (the writer) and `upload` (one pass) run around.
 [dependencies]
 intake = { path = "../intake" }
 journal = { path = "../journal" }
-libc = "0.2"
+signal-hook = { version = "0.4", default-features = false }
 store = { path = "../store" }
 upload = { path = "../upload" }
 verify = { path = "../verify" }
