@@ -32,6 +32,8 @@ pub struct PeerCred {
 pub fn peer_cred(stream: &UnixStream) -> io::Result<PeerCred> {
     #[cfg(target_os = "linux")]
     {
+        // The kernel gives pid 0 for a peer outside this pid namespace, which rustix types as
+        // non-zero; nothing here may rely on the pid.
         let cred = rustix::net::sockopt::socket_peercred(stream)?;
         Ok(PeerCred {
             pid: cred.pid.as_raw_nonzero().get(),
